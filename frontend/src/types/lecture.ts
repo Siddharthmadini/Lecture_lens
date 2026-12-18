@@ -156,3 +156,49 @@ export interface HealthResponse {
   database: string;
   journal_mode: string;
 }
+
+export interface QuizAttemptPoint {
+  attempt_number: number;
+  result_id: string;
+  lecture_id: string;
+  lecture_title: string;
+  score: number;
+  total_questions: number;
+  percentage: number;
+  submitted_at: string;
+}
+
+export interface DashboardAnalyticsResponse {
+  average_score: number;
+  best_score: number;
+  attempts_count: number;
+  attempts: QuizAttemptPoint[];
+}
+
+export interface CompletedTopic {
+  id: string;
+  user_id: string;
+  lecture_id: string | null;
+  title: string;
+  completed: boolean;
+  source: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CompletedTopicsResponse {
+  total: number;
+  completed_count: number;
+  completion_rate: number;
+  topics: CompletedTopic[];
+}
+
+export interface StudyTodo {
+  id: string;
+  user_id: string;
+  title: string;
+  note: string;
+  completed: boolean;
+  created_at: string;
+  updated_at: string;
+}

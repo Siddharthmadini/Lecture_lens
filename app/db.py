@@ -114,13 +114,38 @@ CREATE TABLE IF NOT EXISTS quiz_results (
     user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
     score INTEGER NOT NULL CHECK (score >= 0),
     total_questions INTEGER NOT NULL CHECK (total_questions > 0),
+    percentage REAL NOT NULL DEFAULT 0.0,
     answers_json TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS completed_topics (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    lecture_id TEXT REFERENCES lectures(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
+    source TEXT NOT NULL DEFAULT 'manual',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS study_todos (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_lectures_user_id ON lectures(user_id);
 CREATE INDEX IF NOT EXISTS idx_lectures_status ON lectures(status);
 CREATE INDEX IF NOT EXISTS idx_quiz_results_lecture_id ON quiz_results(lecture_id);
+CREATE INDEX IF NOT EXISTS idx_quiz_results_user_id ON quiz_results(user_id);
+CREATE INDEX IF NOT EXISTS idx_completed_topics_user_id ON completed_topics(user_id);
+CREATE INDEX IF NOT EXISTS idx_study_todos_user_id ON study_todos(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
 """
@@ -201,17 +226,43 @@ CREATE TABLE IF NOT EXISTS quiz_results (
     user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
     score INTEGER NOT NULL CHECK (score >= 0),
     total_questions INTEGER NOT NULL CHECK (total_questions > 0),
+    percentage DOUBLE PRECISION NOT NULL DEFAULT 0.0,
     answers_json TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+);
+
+CREATE TABLE IF NOT EXISTS completed_topics (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    lecture_id TEXT REFERENCES lectures(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
+    source TEXT NOT NULL DEFAULT 'manual',
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT),
+    updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+);
+
+CREATE TABLE IF NOT EXISTS study_todos (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT),
+    updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
 );
 
 CREATE INDEX IF NOT EXISTS idx_lectures_user_id ON lectures(user_id);
 CREATE INDEX IF NOT EXISTS idx_lectures_status ON lectures(status);
 CREATE INDEX IF NOT EXISTS idx_quiz_results_lecture_id ON quiz_results(lecture_id);
+CREATE INDEX IF NOT EXISTS idx_quiz_results_user_id ON quiz_results(user_id);
+CREATE INDEX IF NOT EXISTS idx_completed_topics_user_id ON completed_topics(user_id);
+CREATE INDEX IF NOT EXISTS idx_study_todos_user_id ON study_todos(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS default_language TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'dark';
+ALTER TABLE quiz_results ADD COLUMN IF NOT EXISTS percentage DOUBLE PRECISION NOT NULL DEFAULT 0.0;
 """
 
 
@@ -325,6 +376,14 @@ def init_db(db_path: Path | str | None = None) -> None:
         if "theme" not in user_cols:
             conn.execute(
                 "ALTER TABLE users ADD COLUMN theme TEXT NOT NULL DEFAULT 'dark';"
+            )
+        quiz_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(quiz_results);").fetchall()
+        }
+        if "percentage" not in quiz_cols:
+            conn.execute(
+                "ALTER TABLE quiz_results ADD COLUMN percentage REAL NOT NULL DEFAULT 0.0;"
             )
 
 
@@ -823,20 +882,26 @@ def save_quiz_result(
     answers: list[dict[str, Any]] | list[int],
     user_id: str | None = None,
     result_id: str | None = None,
+    percentage: float | None = None,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Persist a completed quiz attempt."""
+    """Persist a completed quiz attempt including score percentage."""
     rid = result_id or str(uuid.uuid4())
     answers_json = json.dumps(answers)
+    computed_pct = (
+        round(float(percentage), 1)
+        if percentage is not None
+        else round((score / total_questions) * 100.0, 1)
+    )
     with db_session(db_path) as conn:
         conn.execute(
             """
             INSERT INTO quiz_results (
-                id, lecture_id, user_id, score, total_questions, answers_json
+                id, lecture_id, user_id, score, total_questions, percentage, answers_json
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (rid, lecture_id, user_id, score, total_questions, answers_json),
+            (rid, lecture_id, user_id, score, total_questions, computed_pct, answers_json),
         )
         row = conn.execute(
             "SELECT * FROM quiz_results WHERE id = ?", (rid,)
@@ -870,3 +935,380 @@ def list_quiz_results(
                 (lecture_id,),
             ).fetchall()
     return [dict(r) for r in rows]
+
+
+def get_user_quiz_analytics(
+    user_id: str,
+    lecture_id: str | None = None,
+    db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Return chronological per-user quiz attempt metrics and aggregate KPIs."""
+    with db_session(db_path) as conn:
+        if lecture_id:
+            rows = conn.execute(
+                """
+                SELECT
+                    qr.id AS result_id,
+                    qr.lecture_id AS lecture_id,
+                    COALESCE(l.title, 'Lecture') AS lecture_title,
+                    qr.score AS score,
+                    qr.total_questions AS total_questions,
+                    qr.percentage AS percentage,
+                    qr.created_at AS submitted_at
+                FROM quiz_results qr
+                LEFT JOIN lectures l ON l.id = qr.lecture_id
+                WHERE qr.user_id = ? AND qr.lecture_id = ?
+                ORDER BY qr.created_at ASC, qr.id ASC
+                """,
+                (user_id, lecture_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT
+                    qr.id AS result_id,
+                    qr.lecture_id AS lecture_id,
+                    COALESCE(l.title, 'Lecture') AS lecture_title,
+                    qr.score AS score,
+                    qr.total_questions AS total_questions,
+                    qr.percentage AS percentage,
+                    qr.created_at AS submitted_at
+                FROM quiz_results qr
+                LEFT JOIN lectures l ON l.id = qr.lecture_id
+                WHERE qr.user_id = ?
+                ORDER BY qr.created_at ASC, qr.id ASC
+                """,
+                (user_id,),
+            ).fetchall()
+
+    attempts: list[dict[str, Any]] = []
+    for idx, row in enumerate(rows, start=1):
+        rec = dict(row)
+        total = max(1, int(rec["total_questions"]))
+        pct = rec.get("percentage")
+        if pct is None or (pct == 0.0 and int(rec["score"]) > 0):
+            pct = round((int(rec["score"]) / total) * 100.0, 1)
+        attempts.append(
+            {
+                "attempt_number": idx,
+                "result_id": rec["result_id"],
+                "lecture_id": rec["lecture_id"],
+                "lecture_title": rec["lecture_title"],
+                "score": int(rec["score"]),
+                "total_questions": total,
+                "percentage": round(float(pct), 1),
+                "submitted_at": rec["submitted_at"],
+            }
+        )
+
+    if not attempts:
+        return {
+            "average_score": 0.0,
+            "best_score": 0.0,
+            "attempts_count": 0,
+            "attempts": [],
+        }
+
+    percentages = [a["percentage"] for a in attempts]
+    return {
+        "average_score": round(sum(percentages) / len(percentages), 1),
+        "best_score": round(max(percentages), 1),
+        "attempts_count": len(attempts),
+        "attempts": attempts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Completed Topics CRUD (per-user)
+# ---------------------------------------------------------------------------
+
+
+def _serialize_topic(row: Any) -> dict[str, Any]:
+    rec = dict(row)
+    rec["completed"] = bool(rec.get("completed"))
+    return rec
+
+
+def list_completed_topics(
+    user_id: str,
+    db_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """List a user's completed/pending topics ordered newest first."""
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM completed_topics
+            WHERE user_id = ?
+            ORDER BY completed ASC, updated_at DESC, created_at DESC
+            """,
+            (user_id,),
+        ).fetchall()
+    return [_serialize_topic(r) for r in rows]
+
+
+def get_completed_topic(
+    topic_id: str,
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Fetch a completed_topics row by primary key."""
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM completed_topics WHERE id = ?", (topic_id,)
+        ).fetchone()
+    return _serialize_topic(row) if row is not None else None
+
+
+def create_completed_topic(
+    user_id: str,
+    title: str,
+    *,
+    completed: bool = False,
+    lecture_id: str | None = None,
+    source: str = "manual",
+    topic_id: str | None = None,
+    db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Create a per-user topic checklist item."""
+    tid = topic_id or str(uuid.uuid4())
+    cleaned_title = title.strip()[:200]
+    with db_session(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO completed_topics (id, user_id, lecture_id, title, completed, source)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (tid, user_id, lecture_id, cleaned_title, 1 if completed else 0, source),
+        )
+        row = conn.execute(
+            "SELECT * FROM completed_topics WHERE id = ?", (tid,)
+        ).fetchone()
+    return _serialize_topic(row)
+
+
+def upsert_lecture_topic(
+    user_id: str,
+    lecture_id: str,
+    title: str,
+    *,
+    completed: bool,
+    source: str = "lecture",
+    db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Create or update a lecture-linked topic for user_id without duplicating rows."""
+    cleaned_title = title.strip()[:200] or "Lecture Topic"
+    with db_session(db_path) as conn:
+        existing = conn.execute(
+            """
+            SELECT * FROM completed_topics
+            WHERE user_id = ? AND lecture_id = ?
+            """,
+            (user_id, lecture_id),
+        ).fetchone()
+        if existing is not None:
+            next_completed = 1 if (completed or bool(existing["completed"])) else 0
+            conn.execute(
+                """
+                UPDATE completed_topics
+                SET title = ?, completed = ?, source = ?, updated_at = datetime('now')
+                WHERE id = ? AND user_id = ?
+                """,
+                (cleaned_title, next_completed, source, existing["id"], user_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM completed_topics WHERE id = ?", (existing["id"],)
+            ).fetchone()
+            return _serialize_topic(updated)
+
+    return create_completed_topic(
+        user_id=user_id,
+        title=cleaned_title,
+        completed=completed,
+        lecture_id=lecture_id,
+        source=source,
+        db_path=db_path,
+    )
+
+
+def update_completed_topic(
+    topic_id: str,
+    user_id: str,
+    *,
+    title: str | None = None,
+    completed: bool | None = None,
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Update title or completed state for a topic owned by user_id."""
+    updates: list[str] = []
+    values: list[Any] = []
+    if title is not None:
+        cleaned = title.strip()[:200]
+        if not cleaned:
+            raise ValueError("Topic title must not be empty.")
+        updates.append("title = ?")
+        values.append(cleaned)
+    if completed is not None:
+        updates.append("completed = ?")
+        values.append(1 if completed else 0)
+
+    if not updates:
+        existing = get_completed_topic(topic_id, db_path=db_path)
+        return existing if existing and existing["user_id"] == user_id else None
+
+    values.extend([topic_id, user_id])
+    with db_session(db_path) as conn:
+        cursor = conn.execute(
+            f"""
+            UPDATE completed_topics
+            SET {', '.join(updates)}, updated_at = datetime('now')
+            WHERE id = ? AND user_id = ?
+            """,
+            values,
+        )
+        if cursor.rowcount == 0:
+            return None
+        row = conn.execute(
+            "SELECT * FROM completed_topics WHERE id = ?", (topic_id,)
+        ).fetchone()
+    return _serialize_topic(row) if row is not None else None
+
+
+def delete_completed_topic(
+    topic_id: str,
+    user_id: str,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Delete a completed topic strictly owned by user_id."""
+    with db_session(db_path) as conn:
+        cursor = conn.execute(
+            "DELETE FROM completed_topics WHERE id = ? AND user_id = ?",
+            (topic_id, user_id),
+        )
+    return cursor.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Study To-Do & Short Notes CRUD (per-user)
+# ---------------------------------------------------------------------------
+
+
+def _serialize_todo(row: Any) -> dict[str, Any]:
+    rec = dict(row)
+    rec["completed"] = bool(rec.get("completed"))
+    return rec
+
+
+def list_study_todos(
+    user_id: str,
+    db_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """List a user's study to-do & short-note items ordered active first, newest first."""
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM study_todos
+            WHERE user_id = ?
+            ORDER BY completed ASC, updated_at DESC, created_at DESC
+            """,
+            (user_id,),
+        ).fetchall()
+    return [_serialize_todo(r) for r in rows]
+
+
+def get_study_todo(
+    todo_id: str,
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Fetch a study_todos item by primary key."""
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM study_todos WHERE id = ?", (todo_id,)
+        ).fetchone()
+    return _serialize_todo(row) if row is not None else None
+
+
+def create_study_todo(
+    user_id: str,
+    title: str,
+    *,
+    note: str = "",
+    completed: bool = False,
+    todo_id: str | None = None,
+    db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Create a per-user study to-do task with optional short note."""
+    tid = todo_id or str(uuid.uuid4())
+    cleaned_title = title.strip()[:200]
+    cleaned_note = note.strip()[:2000]
+    with db_session(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO study_todos (id, user_id, title, note, completed)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (tid, user_id, cleaned_title, cleaned_note, 1 if completed else 0),
+        )
+        row = conn.execute(
+            "SELECT * FROM study_todos WHERE id = ?", (tid,)
+        ).fetchone()
+    return _serialize_todo(row)
+
+
+def update_study_todo(
+    todo_id: str,
+    user_id: str,
+    *,
+    title: str | None = None,
+    note: str | None = None,
+    completed: bool | None = None,
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Update title, note, or completion state for a to-do item owned by user_id."""
+    updates: list[str] = []
+    values: list[Any] = []
+    if title is not None:
+        cleaned = title.strip()[:200]
+        if not cleaned:
+            raise ValueError("Task title must not be empty.")
+        updates.append("title = ?")
+        values.append(cleaned)
+    if note is not None:
+        updates.append("note = ?")
+        values.append(note.strip()[:2000])
+    if completed is not None:
+        updates.append("completed = ?")
+        values.append(1 if completed else 0)
+
+    if not updates:
+        existing = get_study_todo(todo_id, db_path=db_path)
+        return existing if existing and existing["user_id"] == user_id else None
+
+    values.extend([todo_id, user_id])
+    with db_session(db_path) as conn:
+        cursor = conn.execute(
+            f"""
+            UPDATE study_todos
+            SET {', '.join(updates)}, updated_at = datetime('now')
+            WHERE id = ? AND user_id = ?
+            """,
+            values,
+        )
+        if cursor.rowcount == 0:
+            return None
+        row = conn.execute(
+            "SELECT * FROM study_todos WHERE id = ?", (todo_id,)
+        ).fetchone()
+    return _serialize_todo(row) if row is not None else None
+
+
+def delete_study_todo(
+    todo_id: str,
+    user_id: str,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Delete a study to-do item strictly owned by user_id."""
+    with db_session(db_path) as conn:
+        cursor = conn.execute(
+            "DELETE FROM study_todos WHERE id = ? AND user_id = ?",
+            (todo_id, user_id),
+        )
+    return cursor.rowcount > 0

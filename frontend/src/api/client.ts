@@ -1,5 +1,8 @@
 import type {
   AuthResponse,
+  CompletedTopic,
+  CompletedTopicsResponse,
+  DashboardAnalyticsResponse,
   DoubtAnswer,
   HealthResponse,
   JobStatus,
@@ -7,6 +10,7 @@ import type {
   LecturePack,
   LectureRecord,
   QuizSubmitResponse,
+  StudyTodo,
   TranscriptResult,
   TranscriptSegment,
   UploadAcceptedResponse,
@@ -419,4 +423,104 @@ export async function downloadExport(
   const filename = match?.[1] || `lecture_${lectureId.slice(0, 8)}.${ext}`;
   const blob = await response.blob();
   return { blob, filename };
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard Study Widgets (Quiz Analytics, Completed Topics, Study To-Dos)
+// ---------------------------------------------------------------------------
+
+export function getDashboardAnalytics(
+  lectureId?: string
+): Promise<DashboardAnalyticsResponse> {
+  const qs = lectureId
+    ? `?lecture_id=${encodeURIComponent(lectureId)}`
+    : "";
+  return requestJson<DashboardAnalyticsResponse>(`/dashboard/analytics${qs}`);
+}
+
+export function listCompletedTopics(): Promise<CompletedTopicsResponse> {
+  return requestJson<CompletedTopicsResponse>("/dashboard/topics");
+}
+
+export async function createCompletedTopic(
+  title: string,
+  completed = false,
+  lectureId?: string
+): Promise<CompletedTopic> {
+  const data = await requestJson<{ topic: CompletedTopic }>("/dashboard/topics", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title,
+      completed,
+      lecture_id: lectureId || null,
+    }),
+  });
+  return data.topic;
+}
+
+export async function updateCompletedTopic(
+  topicId: string,
+  payload: { title?: string; completed?: boolean }
+): Promise<CompletedTopic> {
+  const data = await requestJson<{ topic: CompletedTopic }>(
+    `/dashboard/topics/${topicId}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.topic;
+}
+
+export function deleteCompletedTopic(
+  topicId: string
+): Promise<{ status: string; id: string }> {
+  return requestJson<{ status: string; id: string }>(
+    `/dashboard/topics/${topicId}`,
+    { method: "DELETE" }
+  );
+}
+
+export async function listStudyTodos(): Promise<StudyTodo[]> {
+  const data = await requestJson<{ todos: StudyTodo[] }>("/dashboard/todos");
+  return data.todos;
+}
+
+export async function createStudyTodo(
+  title: string,
+  note = "",
+  completed = false
+): Promise<StudyTodo> {
+  const data = await requestJson<{ todo: StudyTodo }>("/dashboard/todos", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title, note, completed }),
+  });
+  return data.todo;
+}
+
+export async function updateStudyTodo(
+  todoId: string,
+  payload: { title?: string; note?: string; completed?: boolean }
+): Promise<StudyTodo> {
+  const data = await requestJson<{ todo: StudyTodo }>(
+    `/dashboard/todos/${todoId}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.todo;
+}
+
+export function deleteStudyTodo(
+  todoId: string
+): Promise<{ status: string; id: string }> {
+  return requestJson<{ status: string; id: string }>(
+    `/dashboard/todos/${todoId}`,
+    { method: "DELETE" }
+  );
 }

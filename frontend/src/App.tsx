@@ -566,11 +566,14 @@ export function App() {
           />
         ) : activeView === "dashboard" ? (
           <DashboardView
+            key={user?.id ?? "guest"}
             lectures={lectures}
+            userId={user?.id ?? null}
             userName={user?.name}
             onNewLecture={handleNewLecture}
             onOpenLecture={handleSelectLecture}
             onDeleteLecture={handleDeleteLecture}
+            onNotify={notify}
           />
         ) : activeView === "workspace" &&
           lectureDetail &&

@@ -503,3 +503,193 @@ def test_legacy_unassigned_lectures_never_leak_to_guests_or_users(
             )
     finally:
         get_settings.cache_clear()
+
+
+def test_dashboard_widgets_persistence_and_user_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify per-user isolation and CRUD across quiz analytics, completed topics, and study to-dos."""
+    from app.db import save_lecture_output, update_job_status
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("AUTH_REQUIRED", "true")
+    get_settings.cache_clear()
+
+    try:
+        with TestClient(app) as client:
+            # 1. Unauthenticated access rejected with 401
+            assert client.get("/dashboard/analytics").status_code == 401
+            assert client.get("/dashboard/topics").status_code == 401
+            assert client.get("/dashboard/todos").status_code == 401
+
+            # Register User A and User B
+            reg_a = client.post(
+                "/auth/register",
+                json={
+                    "name": "Alice Dashboard",
+                    "email": "alice_dash@example.com",
+                    "password": "Password123!",
+                },
+            )
+            assert reg_a.status_code == 201
+            headers_a = {"Authorization": f"Bearer {reg_a.json()['access_token']}"}
+            uid_a = reg_a.json()["user"]["id"]
+
+            reg_b = client.post(
+                "/auth/register",
+                json={
+                    "name": "Bob Dashboard",
+                    "email": "bob_dash@example.com",
+                    "password": "Password123!",
+                },
+            )
+            assert reg_b.status_code == 201
+            headers_b = {"Authorization": f"Bearer {reg_b.json()['access_token']}"}
+
+            # Seed a ready lecture for User A and submit two quiz attempts (0% then 100%)
+            lec_a = create_lecture(
+                title="Operating Systems - Scheduling",
+                original_filename="sched.mp3",
+                file_path="",
+                user_id=uid_a,
+            )
+            save_lecture_output(lec_a["id"], _sample_pack())
+            update_job_status(lec_a["id"], "ready", 100)
+
+            res_wrong = client.post(
+                f"/lectures/{lec_a['id']}/quiz/submit",
+                headers=headers_a,
+                json={"answers": [0]},
+            )
+            assert res_wrong.status_code == 200
+            assert res_wrong.json()["percentage"] == 0.0
+
+            res_right = client.post(
+                f"/lectures/{lec_a['id']}/quiz/submit",
+                headers=headers_a,
+                json={"answers": [3]},
+            )
+            assert res_right.status_code == 200
+            assert res_right.json()["percentage"] == 100.0
+
+            # 2. Quiz analytics widget aggregates strictly User A's attempts
+            analytics_a = client.get("/dashboard/analytics", headers=headers_a)
+            assert analytics_a.status_code == 200
+            data_a = analytics_a.json()
+            assert data_a["attempts_count"] == 2
+            assert data_a["average_score"] == 50.0
+            assert data_a["best_score"] == 100.0
+            assert [a["percentage"] for a in data_a["attempts"]] == [0.0, 100.0]
+
+            filtered_a = client.get(
+                f"/dashboard/analytics?lecture_id={lec_a['id']}",
+                headers=headers_a,
+            )
+            assert filtered_a.status_code == 200
+            assert filtered_a.json()["attempts_count"] == 2
+
+            # 3. Completed Topics auto-marked on quiz submit + manual CRUD
+            topics_a = client.get("/dashboard/topics", headers=headers_a).json()
+            assert topics_a["total"] == 1
+            assert topics_a["completed_count"] == 1
+            assert topics_a["topics"][0]["title"] == "Operating Systems - Scheduling"
+
+            new_topic_res = client.post(
+                "/dashboard/topics",
+                headers=headers_a,
+                json={"title": "Page Replacement Algorithms", "completed": False},
+            )
+            assert new_topic_res.status_code == 201
+            topic_a_id = new_topic_res.json()["topic"]["id"]
+
+            toggle_topic = client.patch(
+                f"/dashboard/topics/{topic_a_id}",
+                headers=headers_a,
+                json={"completed": True},
+            )
+            assert toggle_topic.status_code == 200
+            assert toggle_topic.json()["topic"]["completed"] is True
+
+            # 4. Study To-Do & Short Notes CRUD + TXT export
+            todo_res = client.post(
+                "/dashboard/todos",
+                headers=headers_a,
+                json={"title": "Review Deadlock Conditions", "note": "4 Coffman rules"},
+            )
+            assert todo_res.status_code == 201
+            todo_a_id = todo_res.json()["todo"]["id"]
+
+            edit_todo = client.patch(
+                f"/dashboard/todos/{todo_a_id}",
+                headers=headers_a,
+                json={"completed": True, "note": "Mutual exclusion + circular wait"},
+            )
+            assert edit_todo.status_code == 200
+            assert edit_todo.json()["todo"]["completed"] is True
+            assert "circular wait" in edit_todo.json()["todo"]["note"]
+
+            export_res = client.get("/dashboard/todos/export", headers=headers_a)
+            assert export_res.status_code == 200
+            assert "[x] Review Deadlock Conditions" in export_res.text
+
+            # 5. Strict User Isolation: User B cannot read or mutate User A's widget data
+            analytics_b = client.get("/dashboard/analytics", headers=headers_b).json()
+            assert analytics_b["attempts_count"] == 0
+            assert analytics_b["attempts"] == []
+
+            topics_b = client.get("/dashboard/topics", headers=headers_b).json()
+            assert topics_b["total"] == 0
+            assert topics_b["topics"] == []
+
+            todos_b = client.get("/dashboard/todos", headers=headers_b).json()
+            assert todos_b["todos"] == []
+
+            assert (
+                client.get(
+                    f"/dashboard/analytics?lecture_id={lec_a['id']}",
+                    headers=headers_b,
+                ).status_code
+                == 403
+            )
+            assert (
+                client.patch(
+                    f"/dashboard/topics/{topic_a_id}",
+                    headers=headers_b,
+                    json={"completed": False},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.delete(
+                    f"/dashboard/topics/{topic_a_id}",
+                    headers=headers_b,
+                ).status_code
+                == 403
+            )
+            assert (
+                client.patch(
+                    f"/dashboard/todos/{todo_a_id}",
+                    headers=headers_b,
+                    json={"title": "Hacked"},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.delete(
+                    f"/dashboard/todos/{todo_a_id}",
+                    headers=headers_b,
+                ).status_code
+                == 403
+            )
+
+            # User A deletes their own topic & todo cleanly
+            assert (
+                client.delete(f"/dashboard/topics/{topic_a_id}", headers=headers_a).status_code
+                == 200
+            )
+            assert (
+                client.delete(f"/dashboard/todos/{todo_a_id}", headers=headers_a).status_code
+                == 200
+            )
+    finally:
+        get_settings.cache_clear()

@@ -26,23 +26,35 @@ from pydantic import Field
 
 from app.config import get_settings
 from app.db import (
+    create_completed_topic,
     create_lecture,
+    create_study_todo,
     db_session,
+    delete_completed_topic,
     delete_lecture,
+    delete_study_todo,
     fail_stale_in_progress_jobs,
+    get_completed_topic,
     get_job_status,
     get_lecture,
     get_lecture_output,
+    get_study_todo,
     get_transcript,
+    get_user_quiz_analytics,
     init_db,
+    list_completed_topics,
     list_lectures,
     list_quiz_results,
+    list_study_todos,
     save_lecture_output,
     save_quiz_result,
     save_transcript,
+    update_completed_topic,
     update_job_status,
     update_lecture,
+    update_study_todo,
     update_user,
+    upsert_lecture_topic,
 )
 from app.schemas import (
     JobStatus,
@@ -114,6 +126,37 @@ class OutputsUpdateRequest(StrictSchema):
     short_summary: str | None = None
     detailed_summary: str | None = None
     structured_notes_markdown: str | None = None
+
+
+class TopicCreateRequest(StrictSchema):
+    """Request body to create a per-user completed/pending topic item."""
+
+    title: str = Field(..., min_length=1, max_length=200)
+    completed: bool = False
+    lecture_id: str | None = None
+
+
+class TopicUpdateRequest(StrictSchema):
+    """Request body to update a per-user topic title or completion state."""
+
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    completed: bool | None = None
+
+
+class TodoCreateRequest(StrictSchema):
+    """Request body to create a per-user study to-do task with optional short note."""
+
+    title: str = Field(..., min_length=1, max_length=200)
+    note: str = Field(default="", max_length=2000)
+    completed: bool = False
+
+
+class TodoUpdateRequest(StrictSchema):
+    """Request body to edit a per-user study to-do task or note."""
+
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    note: str | None = Field(default=None, max_length=2000)
+    completed: bool | None = None
 
 
 @asynccontextmanager
@@ -306,6 +349,18 @@ def process_lecture_pipeline(
         rag.build_lecture_index(lecture_id, transcript)
 
         update_job_status(lecture_id, "ready", 100)
+        lec_row = get_lecture(lecture_id)
+        if lec_row and lec_row.get("user_id"):
+            try:
+                upsert_lecture_topic(
+                    user_id=lec_row["user_id"],
+                    lecture_id=lecture_id,
+                    title=lec_row["title"],
+                    completed=False,
+                    source="lecture",
+                )
+            except Exception as topic_exc:
+                logger.warning("Failed to seed topic for lecture %s: %s", lecture_id, topic_exc)
     except Exception as exc:
         logger.exception("Lecture pipeline failed for lecture_id=%s", lecture_id)
         current = get_job_status(lecture_id)
@@ -439,6 +494,18 @@ def process_url_ingestion_pipeline(
         rag.build_lecture_index(lecture_id, transcript)
 
         update_job_status(lecture_id, "ready", 100)
+        lec_row = get_lecture(lecture_id)
+        if lec_row and lec_row.get("user_id"):
+            try:
+                upsert_lecture_topic(
+                    user_id=lec_row["user_id"],
+                    lecture_id=lecture_id,
+                    title=lec_row["title"],
+                    completed=False,
+                    source="lecture",
+                )
+            except Exception as topic_exc:
+                logger.warning("Failed to seed topic for lecture %s: %s", lecture_id, topic_exc)
     except Exception as exc:
         logger.exception("URL ingestion failed for lecture_id=%s", lecture_id)
         try:
@@ -959,7 +1026,7 @@ def submit_quiz(
     current_user: dict[str, Any] | None = Depends(get_optional_user),
 ) -> dict[str, Any]:
     """Grade MCQ answers against stored LecturePack quiz and persist attempt."""
-    _authorize_lecture_access(lecture_id, current_user)
+    lecture = _authorize_lecture_access(lecture_id, current_user)
 
     pack = get_lecture_output(lecture_id)
     if pack is None or not pack.quiz:
@@ -998,22 +1065,259 @@ def submit_quiz(
             }
         )
 
+    percentage = round((score / len(pack.quiz)) * 100, 1)
     saved = save_quiz_result(
         lecture_id=lecture_id,
         score=score,
         total_questions=len(pack.quiz),
         answers=breakdown,
+        percentage=percentage,
         user_id=current_user["id"] if current_user else None,
     )
+
+    if current_user is not None:
+        try:
+            upsert_lecture_topic(
+                user_id=current_user["id"],
+                lecture_id=lecture_id,
+                title=lecture["title"],
+                completed=True,
+                source="quiz",
+            )
+        except Exception as topic_exc:
+            logger.warning("Failed to auto-complete topic on quiz submit: %s", topic_exc)
 
     return {
         "result_id": saved["id"],
         "lecture_id": lecture_id,
         "score": score,
         "total_questions": len(pack.quiz),
-        "percentage": round((score / len(pack.quiz)) * 100, 1),
+        "percentage": percentage,
         "breakdown": breakdown,
     }
+
+
+# ---------------------------------------------------------------------------
+# Per-User Dashboard Study Widgets (Quiz Analytics, Completed Topics, To-Do)
+# ---------------------------------------------------------------------------
+
+
+def _require_owned_topic(topic_id: str, user_id: str) -> dict[str, Any]:
+    topic = get_completed_topic(topic_id)
+    if topic is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Topic '{topic_id}' not found.",
+        )
+    if topic["user_id"] != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to access this topic.",
+        )
+    return topic
+
+
+def _require_owned_todo(todo_id: str, user_id: str) -> dict[str, Any]:
+    todo = get_study_todo(todo_id)
+    if todo is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"To-do item '{todo_id}' not found.",
+        )
+    if todo["user_id"] != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to access this to-do item.",
+        )
+    return todo
+
+
+@app.get("/dashboard/analytics")
+def get_dashboard_analytics(
+    lecture_id: str | None = None,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return strictly per-user quiz attempt progression and summary KPIs."""
+    cleaned_lecture_id = (lecture_id or "").strip() or None
+    if cleaned_lecture_id is not None:
+        _authorize_lecture_access(cleaned_lecture_id, current_user)
+    return get_user_quiz_analytics(
+        user_id=current_user["id"],
+        lecture_id=cleaned_lecture_id,
+    )
+
+
+@app.get("/dashboard/topics")
+def get_dashboard_topics(
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """List completed/pending study topics and completion ratio for current_user."""
+    topics = list_completed_topics(current_user["id"])
+    total = len(topics)
+    completed_count = sum(1 for t in topics if t["completed"])
+    rate = round((completed_count / total) * 100, 1) if total > 0 else 0.0
+    return {
+        "total": total,
+        "completed_count": completed_count,
+        "completion_rate": rate,
+        "topics": topics,
+    }
+
+
+@app.post("/dashboard/topics", status_code=status.HTTP_201_CREATED)
+def add_dashboard_topic(
+    payload: TopicCreateRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Create a manual topic checklist item scoped to current_user."""
+    cleaned_title = payload.title.strip()
+    if not cleaned_title:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Topic title must not be empty.",
+        )
+    lecture_id = (payload.lecture_id or "").strip() or None
+    if lecture_id is not None:
+        _authorize_lecture_access(lecture_id, current_user)
+    topic = create_completed_topic(
+        user_id=current_user["id"],
+        title=cleaned_title,
+        completed=payload.completed,
+        lecture_id=lecture_id,
+        source="manual",
+    )
+    return {"topic": topic}
+
+
+@app.patch("/dashboard/topics/{topic_id}")
+def edit_dashboard_topic(
+    topic_id: str,
+    payload: TopicUpdateRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Update title or completion flag on a topic owned by current_user."""
+    _require_owned_topic(topic_id, current_user["id"])
+    try:
+        updated = update_completed_topic(
+            topic_id,
+            current_user["id"],
+            title=payload.title,
+            completed=payload.completed,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Topic '{topic_id}' not found.",
+        )
+    return {"topic": updated}
+
+
+@app.delete("/dashboard/topics/{topic_id}")
+def remove_dashboard_topic(
+    topic_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, str]:
+    """Delete a topic checklist item owned by current_user."""
+    _require_owned_topic(topic_id, current_user["id"])
+    delete_completed_topic(topic_id, current_user["id"])
+    return {"status": "deleted", "id": topic_id}
+
+
+@app.get("/dashboard/todos")
+def get_dashboard_todos(
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """List study to-do tasks and short notes strictly scoped to current_user."""
+    return {"todos": list_study_todos(current_user["id"])}
+
+
+@app.post("/dashboard/todos", status_code=status.HTTP_201_CREATED)
+def add_dashboard_todo(
+    payload: TodoCreateRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Create a study to-do task + short note scoped to current_user."""
+    cleaned_title = payload.title.strip()
+    if not cleaned_title:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Task title must not be empty.",
+        )
+    todo = create_study_todo(
+        user_id=current_user["id"],
+        title=cleaned_title,
+        note=payload.note,
+        completed=payload.completed,
+    )
+    return {"todo": todo}
+
+
+@app.patch("/dashboard/todos/{todo_id}")
+def edit_dashboard_todo(
+    todo_id: str,
+    payload: TodoUpdateRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Update a study to-do task or short note owned by current_user."""
+    _require_owned_todo(todo_id, current_user["id"])
+    try:
+        updated = update_study_todo(
+            todo_id,
+            current_user["id"],
+            title=payload.title,
+            note=payload.note,
+            completed=payload.completed,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"To-do item '{todo_id}' not found.",
+        )
+    return {"todo": updated}
+
+
+@app.delete("/dashboard/todos/{todo_id}")
+def remove_dashboard_todo(
+    todo_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, str]:
+    """Delete a study to-do item owned by current_user."""
+    _require_owned_todo(todo_id, current_user["id"])
+    delete_study_todo(todo_id, current_user["id"])
+    return {"status": "deleted", "id": todo_id}
+
+
+@app.get("/dashboard/todos/export")
+def export_dashboard_todos(
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> Response:
+    """Export all study to-dos and short notes for current_user as UTF-8 plain text."""
+    todos = list_study_todos(current_user["id"])
+    lines = [f"# {current_user['name']} - Study To-Do & Short Notes", ""]
+    if not todos:
+        lines.append("No tasks or notes saved yet.")
+    else:
+        for item in todos:
+            mark = "[x]" if item["completed"] else "[ ]"
+            lines.append(f"{mark} {item['title']}")
+            if item["note"]:
+                lines.append(f"    Note: {item['note']}")
+    text = "\n".join(lines) + "\n"
+    return Response(
+        content=text.encode("utf-8"),
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="study_todos_notes.txt"'},
+    )
 
 
 @app.get("/lectures/{lecture_id}/export/{fmt}")
