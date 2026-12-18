@@ -26,7 +26,9 @@ from app.services.llm import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     GEMINI_MODEL,
     GROQ_CHAT_COMPLETIONS_URL,
+    GROQ_MAX_OUTPUT_TOKENS,
     GROQ_MODEL,
+    GROQ_SECONDARY_MODEL,
     generate_structured_json,
 )
 
@@ -637,6 +639,101 @@ def test_max_output_tokens_forwarded_to_gemini_and_groq(
                 max_attempts=1,
                 max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
             )
-        assert captured_groq["max_tokens"] == DEFAULT_MAX_OUTPUT_TOKENS
+        assert captured_groq["max_tokens"] == GROQ_MAX_OUTPUT_TOKENS
     finally:
         get_settings.cache_clear()
+
+
+def test_gemini_503_rotates_to_gemini_2_5_flash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When gemini-3.5-flash-lite returns 503 UNAVAILABLE, retry switches to gemini-2.5-flash."""
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeGeminiRotationKey123")
+    get_settings.cache_clear()
+
+    expected_pack = LecturePack.model_validate(_sample_lecture_pack_dict())
+    seen_models: list[str] = []
+
+    def fake_generate_content(*, model, contents, config):
+        seen_models.append(model)
+        if model == "gemini-3.5-flash-lite":
+            raise TimeoutError("503 UNAVAILABLE: high demand")
+        return SimpleNamespace(
+            parsed=expected_pack,
+            text=expected_pack.model_dump_json(),
+        )
+
+    fake_client = MagicMock()
+    fake_client.models.generate_content.side_effect = fake_generate_content
+
+    try:
+        with (
+            patch("app.services.llm.genai.Client", return_value=fake_client),
+            patch("app.services.llm.time.sleep"),
+        ):
+            result = generate_structured_json(
+                system_prompt=GROUNDING_SYSTEM_PROMPT,
+                user_prompt="Summarize lecture.",
+                response_model=LecturePack,
+                max_attempts=3,
+                base_delay=0.1,
+            )
+    finally:
+        get_settings.cache_clear()
+
+    assert result == expected_pack
+    assert seen_models == ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
+
+
+def test_groq_429_parses_try_again_delay_and_compacts_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Groq 429 parses 'Please try again in Xs', strips schema descriptions, and rotates model."""
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeGeminiKey429Test")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_FakeGroqKey429Test")
+    get_settings.cache_clear()
+
+    expected_pack = LecturePack.model_validate(_sample_lecture_pack_dict())
+    fake_gemini = MagicMock()
+    fake_gemini.models.generate_content.side_effect = TimeoutError("503 UNAVAILABLE")
+
+    seen_groq_models: list[str] = []
+    seen_systems: list[str] = []
+    sleep_calls: list[float] = []
+
+    def fake_post(self, url, headers=None, json=None):
+        seen_groq_models.append(json["model"])
+        seen_systems.append(json["messages"][0]["content"])
+        if len(seen_groq_models) == 1:
+            return httpx.Response(
+                429,
+                text='{"error":{"message":"Rate limit reached ... Please try again in 14.5s."}}',
+                request=httpx.Request("POST", url),
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": expected_pack.model_dump_json()}}]},
+            request=httpx.Request("POST", url),
+        )
+
+    try:
+        with (
+            patch("app.services.llm.genai.Client", return_value=fake_gemini),
+            patch.object(httpx.Client, "post", new=fake_post),
+            patch("app.services.llm.time.sleep", side_effect=sleep_calls.append),
+        ):
+            result = generate_structured_json(
+                system_prompt=GROUNDING_SYSTEM_PROMPT,
+                user_prompt="Summarize.",
+                response_model=LecturePack,
+                max_attempts=2,
+                base_delay=0.5,
+            )
+    finally:
+        get_settings.cache_clear()
+
+    assert result == expected_pack
+    assert seen_groq_models == [GROQ_MODEL, GROQ_SECONDARY_MODEL]
+    assert '"description"' not in seen_systems[0]
+    # Gemini attempt backoff (0.5) + Groq parsed '14.5s + 1.0s buffer' = 15.5s
+    assert sleep_calls == [0.5, 15.5]

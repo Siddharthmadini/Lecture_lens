@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any, TypeVar
 
@@ -19,7 +20,13 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
+    GEMINI_MODEL,
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+)
 GROQ_MODEL = "openai/gpt-oss-20b"
+GROQ_SECONDARY_MODEL = "llama-3.1-8b-instant"
 GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 DEFAULT_MAX_ATTEMPTS = 3
@@ -27,7 +34,10 @@ DEFAULT_BASE_DELAY_SECONDS = 1.0
 GROQ_429_DELAY_MULTIPLIER = 5.0
 DEFAULT_TIMEOUT_SECONDS = 90.0
 DEFAULT_MAX_OUTPUT_TOKENS = 16384
+GROQ_MAX_OUTPUT_TOKENS = 4096
 RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+_GROQ_SERIAL_LOCK = threading.Lock()
 
 _SECRET_PATTERN = re.compile(
     r"(AIza[0-9A-Za-z_\-]{6,}|gsk_[0-9A-Za-z_\-]{6,}|key=[0-9A-Za-z_\-]+)"
@@ -185,9 +195,10 @@ def _call_gemini_structured(
 
     last_exc: Exception | None = None
     for attempt in range(max_attempts):
+        model_name = GEMINI_FALLBACK_MODELS[min(attempt, len(GEMINI_FALLBACK_MODELS) - 1)]
         try:
             response = client.models.generate_content(
-                model=GEMINI_MODEL,
+                model=model_name,
                 contents=user_prompt,
                 config=config,
             )
@@ -205,7 +216,8 @@ def _call_gemini_structured(
                 exc, (ValidationError, json.JSONDecodeError)
             )
             logger.warning(
-                "Gemini structured generation attempt %d/%d failed (%s).",
+                "Gemini (%s) structured generation attempt %d/%d failed (%s).",
+                model_name,
                 attempt + 1,
                 max_attempts,
                 _sanitize_error_message(exc),
@@ -219,6 +231,43 @@ def _call_gemini_structured(
     raise last_exc
 
 
+def _strip_schema_descriptions(node: Any) -> Any:
+    """Remove verbose description keys from schema JSON sent to token-capped fallback models."""
+    if isinstance(node, list):
+        return [_strip_schema_descriptions(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    return {
+        k: _strip_schema_descriptions(v)
+        for k, v in node.items()
+        if k != "description"
+    }
+
+
+def _extract_retry_after_seconds(response: httpx.Response) -> float | None:
+    """Parse Retry-After header or Groq 'try again in Xs' body hint (capped at 60s)."""
+    retry_after_raw = response.headers.get("Retry-After")
+    if retry_after_raw:
+        try:
+            return min(max(0.5, float(retry_after_raw)), 60.0)
+        except ValueError:
+            pass
+
+    body = response.text or ""
+    min_sec_match = re.search(
+        r"try again in\s+(?:(\d+)m)?(\d+(?:\.\d+)?)(ms|s)",
+        body,
+        re.IGNORECASE,
+    )
+    if min_sec_match:
+        mins = float(min_sec_match.group(1) or 0.0)
+        val = float(min_sec_match.group(2))
+        unit = min_sec_match.group(3).lower()
+        seconds = (mins * 60.0) + (val / 1000.0 if unit == "ms" else val)
+        return min(max(1.0, seconds + 1.0), 60.0)
+    return None
+
+
 def _call_groq_structured(
     *,
     system_prompt: str,
@@ -230,37 +279,42 @@ def _call_groq_structured(
     timeout_seconds: float,
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
 ) -> T:
-    """Call Groq openai/gpt-oss-20b in JSON object mode with longer 429 backoff retries."""
+    """Call Groq fallback models in JSON object mode with TPM compaction and 429 recovery."""
     api_key = get_settings().groq_api_key.strip()
     if not api_key:
         raise ValueError("GROQ_API_KEY is not configured.")
 
-    cleaned_schema = _build_gemini_response_schema(response_model)
-    schema_json = json.dumps(cleaned_schema, ensure_ascii=True)
+    compact_schema = _strip_schema_descriptions(
+        _build_gemini_response_schema(response_model)
+    )
+    schema_json = json.dumps(compact_schema, ensure_ascii=True, separators=(",", ":"))
     groq_system = (
         f"{system_prompt}\n\n"
-        "You MUST respond with a single valid json object strictly conforming to this JSON Schema:\n"
+        "Respond with a single valid json object matching this JSON Schema:\n"
         f"{schema_json}"
     )
     groq_user = (
         f"{user_prompt}\n\n"
         "Return only a valid json object matching the schema."
     )
-    payload = {
-        "model": GROQ_MODEL,
-        "temperature": temperature,
-        "max_tokens": max_output_tokens,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": groq_system},
-            {"role": "user", "content": groq_user},
-        ],
-    }
+    groq_models = (GROQ_MODEL, GROQ_SECONDARY_MODEL, GROQ_MODEL)
+    groq_max_tokens = min(max_output_tokens, GROQ_MAX_OUTPUT_TOKENS)
 
     last_exc: Exception | None = None
+    active_model = GROQ_MODEL
     for attempt in range(max_attempts):
+        payload = {
+            "model": active_model,
+            "temperature": temperature,
+            "max_tokens": groq_max_tokens,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": groq_system},
+                {"role": "user", "content": groq_user},
+            ],
+        }
         try:
-            with httpx.Client(timeout=timeout_seconds) as client:
+            with _GROQ_SERIAL_LOCK, httpx.Client(timeout=timeout_seconds) as client:
                 response = client.post(
                     GROQ_CHAT_COMPLETIONS_URL,
                     headers={"Authorization": f"Bearer {api_key}"},
@@ -269,7 +323,8 @@ def _call_groq_structured(
         except httpx.RequestError as exc:
             last_exc = exc
             logger.warning(
-                "Groq request attempt %d/%d failed (%s).",
+                "Groq (%s) request attempt %d/%d failed (%s).",
+                active_model,
                 attempt + 1,
                 max_attempts,
                 _sanitize_error_message(exc),
@@ -289,7 +344,8 @@ def _call_groq_structured(
             except (KeyError, IndexError, TypeError, ValidationError, json.JSONDecodeError, ValueError) as exc:
                 last_exc = exc
                 logger.warning(
-                    "Groq response validation attempt %d/%d failed (%s).",
+                    "Groq (%s) response validation attempt %d/%d failed (%s).",
+                    active_model,
                     attempt + 1,
                     max_attempts,
                     _sanitize_error_message(exc),
@@ -308,26 +364,33 @@ def _call_groq_structured(
             )
             if response.status_code == 429:
                 backoff = base_delay * GROQ_429_DELAY_MULTIPLIER * (2**attempt)
-                retry_after_raw = response.headers.get("Retry-After")
-                if retry_after_raw:
-                    try:
-                        backoff = max(backoff, min(float(retry_after_raw), 60.0))
-                    except ValueError:
-                        pass
+                hinted = _extract_retry_after_seconds(response)
+                if hinted is not None:
+                    backoff = max(backoff, hinted)
+                # Try secondary Groq model bucket on TPM exhaustion if another attempt remains
+                if attempt + 1 < len(groq_models):
+                    active_model = groq_models[attempt + 1]
             else:
                 backoff = base_delay * (2**attempt)
 
             logger.warning(
-                "Groq HTTP %d on attempt %d/%d (retrying in %.1fs).",
+                "Groq (%s) HTTP %d on attempt %d/%d (retrying with %s in %.1fs).",
+                payload["model"],
                 response.status_code,
                 attempt + 1,
                 max_attempts,
+                active_model,
                 backoff,
             )
             if attempt < max_attempts - 1:
                 time.sleep(backoff)
                 continue
             raise last_exc
+
+        # If a secondary fallback model is unavailable on this account, restore primary & continue
+        if active_model != GROQ_MODEL and response.status_code in {400, 404} and attempt < max_attempts - 1:
+            active_model = GROQ_MODEL
+            continue
 
         body_detail = _sanitize_http_body(response.text)
         raise ValueError(
