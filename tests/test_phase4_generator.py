@@ -28,7 +28,8 @@ from app.services.llm import (
     GROQ_CHAT_COMPLETIONS_URL,
     GROQ_MAX_OUTPUT_TOKENS,
     GROQ_MODEL,
-    GROQ_SECONDARY_MODEL,
+    OPENROUTER_CHAT_COMPLETIONS_URL,
+    OPENROUTER_FREE_MODEL,
     generate_structured_json,
 )
 
@@ -644,67 +645,102 @@ def test_max_output_tokens_forwarded_to_gemini_and_groq(
         get_settings.cache_clear()
 
 
-def test_gemini_503_rotates_to_gemini_2_5_flash(
+def test_no_hardcoded_gemini_2_5_flash_and_ordered_fallback_routing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When gemini-3.5-flash-lite returns 503 UNAVAILABLE, retry switches to gemini-2.5-flash."""
-    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeGeminiRotationKey123")
+    """gemini-3.5-flash-lite is primary with zero hardcoded 2.5-flash fallbacks; 404/429 steps through configured list."""
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeGeminiKeyPrimary123")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-FakeOpenRouterKey123")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_FakeGroqKeyFallback123")
+    monkeypatch.setenv(
+        "LLM_FALLBACK_MODELS",
+        "openrouter:meta-llama/llama-3.3-70b-instruct:free,groq:openai/gpt-oss-20b",
+    )
     get_settings.cache_clear()
 
     expected_pack = LecturePack.model_validate(_sample_lecture_pack_dict())
-    seen_models: list[str] = []
+    seen_gemini_models: list[str] = []
+    seen_http_calls: list[tuple[str, str]] = []
 
-    def fake_generate_content(*, model, contents, config):
-        seen_models.append(model)
-        if model == "gemini-3.5-flash-lite":
-            raise TimeoutError("503 UNAVAILABLE: high demand")
-        return SimpleNamespace(
-            parsed=expected_pack,
-            text=expected_pack.model_dump_json(),
+    def fake_gemini_404(*, model, contents, config):
+        seen_gemini_models.append(model)
+        raise RuntimeError("404 NOT_FOUND: model unavailable")
+
+    fake_gemini_client = MagicMock()
+    fake_gemini_client.models.generate_content.side_effect = fake_gemini_404
+
+    def fake_http_post(self, url, headers=None, json=None):
+        seen_http_calls.append((url, json["model"]))
+        if url == OPENROUTER_CHAT_COMPLETIONS_URL:
+            return httpx.Response(
+                429,
+                text='{"error":{"message":"Rate limit exceeded on free tier"}}',
+                request=httpx.Request("POST", url),
+            )
+        assert url == GROQ_CHAT_COMPLETIONS_URL
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": expected_pack.model_dump_json()}}]},
+            request=httpx.Request("POST", url),
         )
 
-    fake_client = MagicMock()
-    fake_client.models.generate_content.side_effect = fake_generate_content
-
     try:
+        settings_obj = get_settings()
+        assert settings_obj.gemini_primary_model == "gemini-3.5-flash-lite"
+        fallbacks = settings_obj.parsed_llm_fallback_models()
+        assert all("gemini-2.5-flash" not in model_id for _, model_id in fallbacks)
+        assert fallbacks == [
+            ("openrouter", OPENROUTER_FREE_MODEL),
+            ("groq", GROQ_MODEL),
+        ]
+
         with (
-            patch("app.services.llm.genai.Client", return_value=fake_client),
+            patch("app.services.llm.genai.Client", return_value=fake_gemini_client),
+            patch.object(httpx.Client, "post", new=fake_http_post),
             patch("app.services.llm.time.sleep"),
         ):
             result = generate_structured_json(
                 system_prompt=GROUNDING_SYSTEM_PROMPT,
                 user_prompt="Summarize lecture.",
                 response_model=LecturePack,
-                max_attempts=3,
+                max_attempts=2,
                 base_delay=0.1,
             )
     finally:
         get_settings.cache_clear()
 
     assert result == expected_pack
-    assert seen_models == ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
+    assert seen_gemini_models == ["gemini-3.5-flash-lite"]
+    assert seen_http_calls == [
+        (OPENROUTER_CHAT_COMPLETIONS_URL, OPENROUTER_FREE_MODEL),
+        (OPENROUTER_CHAT_COMPLETIONS_URL, OPENROUTER_FREE_MODEL),
+        (GROQ_CHAT_COMPLETIONS_URL, GROQ_MODEL),
+    ]
 
 
 def test_groq_429_parses_try_again_delay_and_compacts_schema(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Groq 429 parses 'Please try again in Xs', strips schema descriptions, and rotates model."""
+    """Groq 429 parses 'Please try again in Xs' and strips schema descriptions."""
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeGeminiKey429Test")
     monkeypatch.setenv("GROQ_API_KEY", "gsk_FakeGroqKey429Test")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_FALLBACK_MODELS", raising=False)
     get_settings.cache_clear()
 
     expected_pack = LecturePack.model_validate(_sample_lecture_pack_dict())
     fake_gemini = MagicMock()
     fake_gemini.models.generate_content.side_effect = TimeoutError("503 UNAVAILABLE")
 
-    seen_groq_models: list[str] = []
     seen_systems: list[str] = []
     sleep_calls: list[float] = []
+    groq_calls = 0
 
     def fake_post(self, url, headers=None, json=None):
-        seen_groq_models.append(json["model"])
+        nonlocal groq_calls
+        groq_calls += 1
         seen_systems.append(json["messages"][0]["content"])
-        if len(seen_groq_models) == 1:
+        if groq_calls == 1:
             return httpx.Response(
                 429,
                 text='{"error":{"message":"Rate limit reached ... Please try again in 14.5s."}}',
@@ -733,7 +769,75 @@ def test_groq_429_parses_try_again_delay_and_compacts_schema(
         get_settings.cache_clear()
 
     assert result == expected_pack
-    assert seen_groq_models == [GROQ_MODEL, GROQ_SECONDARY_MODEL]
     assert '"description"' not in seen_systems[0]
     # Gemini attempt backoff (0.5) + Groq parsed '14.5s + 1.0s buffer' = 15.5s
     assert sleep_calls == [0.5, 15.5]
+
+
+def test_chunk_extract_normalization_and_validation_repair(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """ChunkExtract normalizes code fences, dict items, and triggers repair retry on bad JSON."""
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeGeminiRepairKey123")
+    get_settings.cache_clear()
+
+    # 1. Direct normalization of messy LLM object structures
+    normalized = ChunkExtract.model_validate(
+        {
+            "key_points": "- First point\n- Second point",
+            "definitions": [{"term": "RAG", "definition": "Retrieval-Augmented Generation"}],
+            "topics": ["Vector search", "Embeddings"],
+            "unexpected_extra_field": "should be ignored safely",
+        }
+    )
+    assert normalized.key_points == ["First point", "Second point"]
+    assert normalized.definitions == ["RAG: Retrieval-Augmented Generation"]
+    assert normalized.concepts == ["Vector search", "Embeddings"]
+
+    # 2. Repair retry when Gemini first returns invalid non-JSON prose, then fenced JSON
+    calls: list[str] = []
+    fenced_valid = (
+        "Here is the output:\n```json\n"
+        + json.dumps(
+            {
+                "key_points": ["Gradient descent updates weights."],
+                "definitions": [{"term": "Learning rate", "definition": "Step size"}],
+            }
+        )
+        + "\n```"
+    )
+
+    def fake_generate_content(*, model, contents, config):
+        calls.append(contents)
+        if len(calls) == 1:
+            return SimpleNamespace(parsed=None, text="NOT_JSON_AT_ALL")
+        return SimpleNamespace(parsed=None, text=fenced_valid)
+
+    fake_client = MagicMock()
+    fake_client.models.generate_content.side_effect = fake_generate_content
+    caplog.set_level(logging.WARNING)
+
+    try:
+        with (
+            patch("app.services.llm.genai.Client", return_value=fake_client),
+            patch("app.services.llm.time.sleep"),
+        ):
+            result = generate_structured_json(
+                system_prompt=GROUNDING_SYSTEM_PROMPT,
+                user_prompt="Extract key points from PRIVATE_TRANSCRIPT_SECRET.",
+                response_model=ChunkExtract,
+                max_attempts=2,
+                base_delay=0.1,
+            )
+    finally:
+        get_settings.cache_clear()
+
+    assert len(calls) == 2
+    assert "REPAIR INSTRUCTION" in calls[1]
+    assert result.key_points == ["Gradient descent updates weights."]
+    assert result.definitions == ["Learning rate: Step size"]
+    assert result.concepts == []
+    assert "provider=gemini model=gemini-3.5-flash-lite" in caplog.text
+    assert "AIzaFakeGeminiRepairKey123" not in caplog.text
+    assert "PRIVATE_TRANSCRIPT_SECRET" not in caplog.text

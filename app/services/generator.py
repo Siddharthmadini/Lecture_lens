@@ -4,9 +4,9 @@ import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
-from typing import Sequence
+from typing import Any, Sequence
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from app.schemas import ExamQuestion, LecturePack, MCQItem, StrictSchema, TranscriptResult
 from app.services.llm import DEFAULT_MAX_OUTPUT_TOKENS, generate_structured_json
@@ -64,12 +64,99 @@ _STOP_WORDS = frozenset(
 )
 
 
+def _coerce_str_list(value: Any) -> list[str]:
+    """Normalize LLM strings, bullet blocks, dicts, or scalars into a clean list[str]."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        lines = [re.sub(r"^\s*[-*•\d.)]+\s*", "", ln).strip() for ln in value.splitlines()]
+        non_empty = [ln for ln in lines if ln]
+        if non_empty:
+            return non_empty
+        stripped = value.strip()
+        return [stripped] if stripped else []
+    if isinstance(value, dict):
+        items: list[str] = []
+        for k, v in value.items():
+            key_s = str(k).strip()
+            val_s = str(v).strip() if v is not None else ""
+            if key_s and val_s:
+                items.append(f"{key_s}: {val_s}")
+            elif val_s:
+                items.append(val_s)
+        return items
+    if not isinstance(value, (list, tuple, set)):
+        text = str(value).strip()
+        return [text] if text else []
+
+    out: list[str] = []
+    for item in value:
+        if item is None:
+            continue
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned:
+                out.append(cleaned)
+        elif isinstance(item, dict):
+            term = item.get("term") or item.get("name") or item.get("concept") or item.get("title")
+            defn = item.get("definition") or item.get("meaning") or item.get("explanation") or item.get("description") or item.get("text") or item.get("point")
+            if term and defn:
+                out.append(f"{str(term).strip()}: {str(defn).strip()}")
+            else:
+                parts = [str(v).strip() for v in item.values() if v is not None and str(v).strip()]
+                if parts:
+                    out.append(": ".join(parts[:2]) if len(parts) == 2 else " — ".join(parts))
+        else:
+            cleaned = str(item).strip()
+            if cleaned:
+                out.append(cleaned)
+    return out
+
+
 class ChunkExtract(StrictSchema):
     """Intermediate Map-step extraction for a single transcript chunk."""
 
     key_points: list[str] = Field(default_factory=list)
     definitions: list[str] = Field(default_factory=list)
     concepts: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_chunk_extract(cls, data: Any) -> Any:
+        """Coerce noisy LLM JSON structures into clean ChunkExtract string lists."""
+        if isinstance(data, str):
+            raw = data.strip()
+            if raw.startswith("```"):
+                raw = re.sub(r"^```(?:json)?\s*", "", raw)
+                raw = re.sub(r"\s*```$", "", raw).strip()
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                return {"key_points": _coerce_str_list(raw), "definitions": [], "concepts": []}
+
+        if not isinstance(data, dict):
+            return {"key_points": _coerce_str_list(data), "definitions": [], "concepts": []}
+
+        key_points = (
+            data.get("key_points")
+            if "key_points" in data
+            else data.get("points") or data.get("highlights") or data.get("takeaways")
+        )
+        definitions = (
+            data.get("definitions")
+            if "definitions" in data
+            else data.get("glossary") or data.get("terms")
+        )
+        concepts = (
+            data.get("concepts")
+            if "concepts" in data
+            else data.get("topics") or data.get("main_concepts") or data.get("ideas")
+        )
+        return {
+            "key_points": _coerce_str_list(key_points),
+            "definitions": _coerce_str_list(definitions),
+            "concepts": _coerce_str_list(concepts),
+        }
 
 
 class QuestionTopUp(StrictSchema):

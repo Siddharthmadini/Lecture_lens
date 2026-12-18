@@ -24,6 +24,14 @@ services:
         sync: false # Recommended: paste your free Neon PostgreSQL connection string for permanent persistence
       - key: CORS_ORIGINS
         sync: false # Set to your Render Static Site URL, e.g. https://lecturelens-web.onrender.com
+      - key: GEMINI_PRIMARY_MODEL
+        value: gemini-3.5-flash-lite
+      - key: OPENROUTER_FREE_MODEL
+        value: meta-llama/llama-3.3-70b-instruct:free
+      - key: GROQ_FALLBACK_MODEL
+        value: openai/gpt-oss-20b
+      - key: OPENROUTER_API_KEY
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: GROQ_API_KEY

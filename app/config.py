@@ -20,7 +20,12 @@ class Settings(BaseSettings):
 
     app_name: str = "LectureLens"
     gemini_api_key: str = ""
+    gemini_primary_model: str = "gemini-3.5-flash-lite"
+    openrouter_api_key: str = ""
+    openrouter_free_model: str = "meta-llama/llama-3.3-70b-instruct:free"
     groq_api_key: str = ""
+    groq_fallback_model: str = "openai/gpt-oss-20b"
+    llm_fallback_models: str = ""
     default_stt_engine: str = "groq_whisper"
     max_upload_mb: int = Field(default=500, gt=0)
     chunk_minutes: int = Field(default=12, gt=0)
@@ -80,6 +85,47 @@ class Settings(BaseSettings):
         if raw.startswith("postgres://"):
             return "postgresql://" + raw[len("postgres://") :]
         return raw
+
+    def parsed_llm_fallback_models(self) -> list[tuple[str, str]]:
+        """Parse ordered fallback (provider, model_id) targets from LLM_FALLBACK_MODELS or keys."""
+        primary_gemini = self.gemini_primary_model.strip() or "gemini-3.5-flash-lite"
+        raw_list = self.llm_fallback_models.strip()
+        if raw_list:
+            parsed: list[tuple[str, str]] = []
+            for entry in raw_list.split(","):
+                token = entry.strip()
+                if not token:
+                    continue
+                lower = token.lower()
+                if lower.startswith(("gemini:", "openrouter:", "groq:")):
+                    provider, model_id = token.split(":", 1)
+                    provider = provider.strip().lower()
+                    model_id = model_id.strip()
+                elif "gemini" in lower:
+                    provider, model_id = "gemini", token
+                elif ":free" in lower or (
+                    "/" in token and not lower.startswith(("openai/", "llama", "mixtral", "gemma", "qwen/"))
+                ):
+                    provider, model_id = "openrouter", token
+                elif self.openrouter_api_key.strip() and "/" in token and not lower.startswith("openai/gpt-oss"):
+                    provider, model_id = "openrouter", token
+                else:
+                    provider, model_id = "groq", token
+
+                if model_id and (provider != "gemini" or model_id != primary_gemini):
+                    pair = (provider, model_id)
+                    if pair not in parsed:
+                        parsed.append(pair)
+            return parsed
+
+        defaults: list[tuple[str, str]] = []
+        if self.openrouter_api_key.strip():
+            or_model = self.openrouter_free_model.strip() or "meta-llama/llama-3.3-70b-instruct:free"
+            defaults.append(("openrouter", or_model))
+        if self.groq_api_key.strip():
+            groq_model = self.groq_fallback_model.strip() or "openai/gpt-oss-20b"
+            defaults.append(("groq", groq_model))
+        return defaults
 
 
 @lru_cache
