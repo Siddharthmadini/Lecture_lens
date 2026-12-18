@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Sequence
 
 from pydantic import Field
@@ -405,14 +406,21 @@ def generate_lecture_pack(
         )
 
     chunks = split_text_into_word_chunks(normalized, target_words=chunk_target_words)
-    extracts: list[ChunkExtract] = [
-        generate_structured_json(
+    total_chunks = len(chunks)
+
+    def _map_one(item: tuple[int, str]) -> ChunkExtract:
+        idx, chunk = item
+        return generate_structured_json(
             system_prompt=GROUNDING_SYSTEM_PROMPT,
-            user_prompt=_build_map_prompt(chunk, idx, len(chunks)),
+            user_prompt=_build_map_prompt(chunk, idx, total_chunks),
             response_model=ChunkExtract,
         )
-        for idx, chunk in enumerate(chunks)
-    ]
+
+    if total_chunks <= 1:
+        extracts = [_map_one((0, chunks[0]))]
+    else:
+        with ThreadPoolExecutor(max_workers=min(3, total_chunks)) as executor:
+            extracts = list(executor.map(_map_one, enumerate(chunks)))
 
     pack = generate_structured_json(
         system_prompt=GROUNDING_SYSTEM_PROMPT,

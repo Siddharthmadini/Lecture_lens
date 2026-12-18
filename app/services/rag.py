@@ -1,22 +1,29 @@
 """Per-lecture FAISS RAG indexing, timestamped retrieval, and grounded Q&A."""
 
 import json
+import logging
 import re
+import zlib
 from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import faiss
 import numpy as np
 from pydantic import Field
-from sentence_transformers import SentenceTransformer
 
 from app.config import get_settings
 from app.schemas import StrictSchema, TranscriptResult, TranscriptSegment
 from app.services.llm import generate_structured_json
 
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
+
+logger = logging.getLogger(__name__)
+
 EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
+EMBEDDING_DIMENSION = 384
 DEFAULT_CHUNK_TARGET_WORDS = 400
 DEFAULT_CHUNK_OVERLAP_WORDS = 60
 
@@ -92,27 +99,66 @@ def get_lecture_index_dir(
 
 
 @lru_cache(maxsize=1)
-def _get_embedding_model() -> SentenceTransformer:
-    """Lazy-load and cache the all-MiniLM-L6-v2 sentence-transformer model."""
+def _get_embedding_model() -> "SentenceTransformer":
+    """Lazy-import and cache all-MiniLM-L6-v2 so PyTorch is never loaded unless needed."""
+    from sentence_transformers import SentenceTransformer
+
     return SentenceTransformer(EMBEDDING_MODEL_NAME)
 
 
+def _embed_lightweight(texts: Sequence[str], dim: int = EMBEDDING_DIMENSION) -> np.ndarray:
+    """Fast, low-memory 384-d hashed unigram/bigram/trigram embeddings (~0 MB RAM overhead)."""
+    matrix = np.zeros((len(texts), dim), dtype=np.float32)
+    for row_idx, raw_text in enumerate(texts):
+        tokens = re.findall(r"[a-z0-9]+", raw_text.lower())
+        if not tokens:
+            continue
+        vec = matrix[row_idx]
+        # Word unigrams (weight 2.0) and bigrams (weight 1.5)
+        for i, tok in enumerate(tokens):
+            h = zlib.crc32(tok.encode("utf-8"))
+            vec[h % dim] += 2.0 if (h & 1) == 0 else -2.0
+            if i + 1 < len(tokens):
+                bg = f"{tok}_{tokens[i + 1]}".encode("utf-8")
+                bh = zlib.crc32(bg)
+                vec[bh % dim] += 1.5 if (bh & 1) == 0 else -1.5
+            # Character 3-grams for partial/morphological matching
+            if len(tok) >= 4:
+                for j in range(len(tok) - 2):
+                    th = zlib.crc32(tok[j : j + 3].encode("utf-8"))
+                    vec[th % dim] += 0.5 if (th & 1) == 0 else -0.5
+
+    faiss.normalize_L2(matrix)
+    return matrix
+
+
 def embed_texts(texts: Sequence[str]) -> np.ndarray:
-    """Compute L2-normalized float32 embeddings for a sequence of texts."""
+    """Compute L2-normalized float32 embeddings using SentenceTransformer or lightweight mode."""
     if not texts:
-        return np.empty((0, 384), dtype=np.float32)
-    model = _get_embedding_model()
-    vectors = model.encode(
-        list(texts),
-        convert_to_numpy=True,
-        normalize_embeddings=True,
-        show_progress_bar=False,
-    )
-    arr = np.asarray(vectors, dtype=np.float32)
-    if arr.ndim == 1:
-        arr = arr.reshape(1, -1)
-    faiss.normalize_L2(arr)
-    return arr
+        return np.empty((0, EMBEDDING_DIMENSION), dtype=np.float32)
+
+    if get_settings().rag_lightweight_embeddings:
+        return _embed_lightweight(texts)
+
+    try:
+        model = _get_embedding_model()
+        vectors = model.encode(
+            list(texts),
+            convert_to_numpy=True,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )
+        arr = np.asarray(vectors, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        faiss.normalize_L2(arr)
+        return arr
+    except Exception as exc:
+        logger.warning(
+            "SentenceTransformer embedding unavailable (%s); falling back to lightweight hashed embeddings.",
+            exc,
+        )
+        return _embed_lightweight(texts)
 
 
 def _split_oversized_segment(

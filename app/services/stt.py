@@ -4,6 +4,7 @@ import logging
 import re
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -408,9 +409,24 @@ def transcribe_chunks(
     language: str | None = None,
     overlap_seconds: float = 5.0,
 ) -> TranscriptResult:
-    """Transcribe a list of audio chunks and stitch them into a single TranscriptResult."""
-    chunk_results = [
-        {
+    """Transcribe audio chunks (concurrently when multiple) and stitch them together."""
+    chunk_list = list(chunks)
+    if len(chunk_list) <= 1:
+        chunk_results = [
+            {
+                "offset_seconds": float(chunk["offset_seconds"]),
+                "transcript": transcribe_chunk(
+                    chunk["path"],
+                    engine=engine,
+                    language=language,
+                ),
+            }
+            for chunk in chunk_list
+        ]
+        return stitch_transcript_chunks(chunk_results, overlap_seconds=overlap_seconds)
+
+    def _run_one(chunk: dict[str, Any]) -> dict[str, Any]:
+        return {
             "offset_seconds": float(chunk["offset_seconds"]),
             "transcript": transcribe_chunk(
                 chunk["path"],
@@ -418,6 +434,9 @@ def transcribe_chunks(
                 language=language,
             ),
         }
-        for chunk in chunks
-    ]
+
+    max_workers = min(4, len(chunk_list))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        chunk_results = list(executor.map(_run_one, chunk_list))
+
     return stitch_transcript_chunks(chunk_results, overlap_seconds=overlap_seconds)

@@ -32,6 +32,9 @@ export function friendlyErrorMessage(raw: string | null | undefined): string {
     return "Something went wrong while processing this lecture. Please try again.";
   }
   const lower = raw.toLowerCase();
+  if (lower.includes("invalid_api_key") || lower.includes("invalid api key") || lower.includes("http 401")) {
+    return `${raw} — Verify GROQ_API_KEY / GEMINI_API_KEY in your backend environment variables (no extra spaces or quotes).`;
+  }
   if (lower.includes("groq_api_key") || lower.includes("gemini_api_key")) {
     return `${raw} — Check your API keys in the backend .env file.`;
   }

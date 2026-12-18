@@ -222,3 +222,32 @@ def test_parsed_cors_origins_normalizes_render_hosts(
         ]
     finally:
         get_settings.cache_clear()
+
+
+def test_fail_stale_in_progress_jobs_recovers_stuck_jobs(tmp_path: Path) -> None:
+    """Interrupted jobs from prior crashes are marked failed on startup without touching ready rows."""
+    from app.db import fail_stale_in_progress_jobs
+
+    db_file = tmp_path / "stale_jobs.db"
+    init_db(db_file)
+
+    stuck = create_lecture(
+        title="Stuck at 85%",
+        original_filename="stuck.pdf",
+        file_path="",
+        db_path=db_file,
+    )
+    update_job_status(stuck["id"], "indexing_rag", 85, db_path=db_file)
+
+    ready = create_lecture(
+        title="Completed Lecture",
+        original_filename="ready.mp3",
+        file_path="",
+        db_path=db_file,
+    )
+    update_job_status(ready["id"], "ready", 100, db_path=db_file)
+
+    recovered = fail_stale_in_progress_jobs(db_path=db_file)
+    assert recovered == 1
+    assert get_job_status(stuck["id"], db_path=db_file).status == "failed"  # type: ignore[union-attr]
+    assert get_job_status(ready["id"], db_path=db_file).status == "ready"  # type: ignore[union-attr]

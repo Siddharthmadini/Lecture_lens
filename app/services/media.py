@@ -182,6 +182,8 @@ def extract_audio(input_path: str | Path, output_dir: str | Path) -> str:
     cmd = [
         ffmpeg_bin,
         "-y",
+        "-loglevel",
+        "error",
         "-i",
         str(source_path),
         "-vn",
@@ -191,6 +193,8 @@ def extract_audio(input_path: str | Path, output_dir: str | Path) -> str:
         "16000",
         "-b:a",
         "48k",
+        "-compression_level",
+        "0",
         "-f",
         "mp3",
         str(output_path),

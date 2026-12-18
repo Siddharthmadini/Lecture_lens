@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     auth_required: bool = True
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     session_ttl_hours: int = Field(default=168, gt=0)
+    rag_lightweight_embeddings: bool = False
 
     data_dir: Path = BASE_DIR / "data"
     uploads_dir: Path | None = None

@@ -18,6 +18,8 @@ services:
         value: "12"
       - key: DEFAULT_STT_ENGINE
         value: groq_whisper
+      - key: RAG_LIGHTWEIGHT_EMBEDDINGS
+        value: "true"
       - key: CORS_ORIGINS
         sync: false # Set to your Render Static Site URL, e.g. https://lecturelens-web.onrender.com
       - key: GEMINI_API_KEY

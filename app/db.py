@@ -480,6 +480,32 @@ def update_job_status(
     return validated
 
 
+def fail_stale_in_progress_jobs(db_path: Path | str | None = None) -> int:
+    """Mark any incomplete jobs left running from a prior server process as failed."""
+    recovery_msg = (
+        "Processing was interrupted by a server restart or memory limit. "
+        "Please click Retry or re-submit the lecture."
+    )
+    with db_session(db_path) as conn:
+        cursor = conn.execute(
+            """
+            UPDATE lectures
+            SET status = 'failed',
+                error_message = COALESCE(error_message, ?),
+                updated_at = datetime('now')
+            WHERE status IN (
+                'uploaded',
+                'extracting_audio',
+                'transcribing',
+                'generating',
+                'indexing_rag'
+            )
+            """,
+            (recovery_msg,),
+        )
+    return cursor.rowcount
+
+
 def get_job_status(
     lecture_id: str, db_path: Path | str | None = None
 ) -> JobStatus | None:

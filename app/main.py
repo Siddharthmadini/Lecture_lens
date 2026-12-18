@@ -29,6 +29,7 @@ from app.db import (
     create_lecture,
     db_session,
     delete_lecture,
+    fail_stale_in_progress_jobs,
     get_job_status,
     get_lecture,
     get_lecture_output,
@@ -117,10 +118,13 @@ class OutputsUpdateRequest(StrictSchema):
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize storage directories and SQLite database on startup."""
+    """Initialize storage directories, SQLite database, and recover interrupted jobs on startup."""
     app_settings = get_settings()
     app_settings.ensure_data_dirs()
     init_db()
+    recovered = fail_stale_in_progress_jobs()
+    if recovered:
+        logger.warning("Marked %d interrupted background job(s) as failed after restart.", recovered)
     yield
 
 

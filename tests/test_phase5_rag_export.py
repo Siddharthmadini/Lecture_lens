@@ -250,3 +250,54 @@ def test_export_pdf_and_txt_full_15_questions_and_10_mcqs(tmp_path: Path) -> Non
     assert len(pdf_bytes) > 1500
     assert "Q15 (10 Marks)" in txt_out
     assert "10M Q5: Analyze architecture 5." in txt_out
+
+
+def test_lightweight_rag_embeddings_index_and_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RAG_LIGHTWEIGHT_EMBEDDINGS=true builds FAISS index and retrieves relevant chunk without PyTorch."""
+    from app.config import get_settings
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("RAG_LIGHTWEIGHT_EMBEDDINGS", "true")
+    get_settings.cache_clear()
+
+    try:
+        transcript = TranscriptResult(
+            language="en",
+            engine="url_document",
+            duration=0.0,
+            segments=[
+                TranscriptSegment(
+                    start=0.0,
+                    end=0.0,
+                    text="Quantum mechanics describes wave-particle duality and the Schrodinger equation.",
+                ),
+                TranscriptSegment(
+                    start=0.0,
+                    end=0.0,
+                    text="Classical thermodynamics studies entropy, heat engines, and Carnot efficiency.",
+                ),
+            ],
+            full_text="Quantum mechanics and thermodynamics.",
+        )
+
+        with patch("app.services.rag._get_embedding_model", side_effect=AssertionError("Should not load SentenceTransformer")):
+            info = build_lecture_index(
+                "lec-light",
+                transcript,
+                target_words=12,
+                overlap_words=0,
+                index_root=tmp_path / "faiss",
+            )
+            assert info["chunk_count"] >= 2
+            hits = search_lecture_chunks(
+                "lec-light",
+                "What does Schrodinger equation describe in quantum mechanics?",
+                top_k=1,
+                index_root=tmp_path / "faiss",
+            )
+            assert len(hits) == 1
+            assert "Schrodinger" in hits[0]["text"]
+    finally:
+        get_settings.cache_clear()
