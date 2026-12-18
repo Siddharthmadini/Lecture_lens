@@ -140,53 +140,48 @@ npm run build
 
 ---
 
-## Production Deployment Guide (Render)
+## Production Deployment Guide (Render Free Tier)
 
-LectureLens includes a Render Blueprint (`render.yaml`) and backend container definition (`Dockerfile`) configured exclusively for Render (`Web Service` + `Static Site` + `Persistent Disk`).
+LectureLens is configured with `Dockerfile`, `.dockerignore`, and a free-tier `render.yaml` for **$0 / no-card deployment** on Render (`Web Service (Free)` + `Static Site (Free)`).
 
-### 1. Deploy via Render Blueprint (`render.yaml`)
-1. Push the repository root (`lecturelens/`) containing `render.yaml`, `Dockerfile`, and `frontend/` to GitHub.
-2. In Render Dashboard, select **New +** -> **Blueprint** and connect your GitHub repository.
-3. Render provisions two services:
-   - **`lecturelens-api`** (`Web Service`, Docker runtime, `Dockerfile`, Persistent Disk `/var/data/lecturelens`, Health Check `/health`)
-   - **`lecturelens-web`** (`Static Site`, `rootDir: frontend`, `npm ci && npm run build`, publish dir `dist`, SPA rewrite `/* -> /index.html`, auto-injected `VITE_API_URL`)
-4. Enter the prompted `sync: false` secrets on **`lecturelens-api`**:
-   - `GEMINI_API_KEY`
-   - `GROQ_API_KEY`
-   - `CORS_ORIGINS`: set to your deployed static site origin (e.g. `https://lecturelens-web.onrender.com`)
+### 1. Manual Render Setup (No Blueprint / No Credit Card)
+Create the two services individually in the Render Dashboard:
 
-> Note: Render Persistent Disks require a paid Web Service plan (`starter` or higher). Free Render Web Services use ephemeral storage, so SQLite and FAISS indexes would reset on restart without a mounted disk.
+#### Backend Web Service (`lecturelens-api`)
+1. Click **New +** -> **Web Service** and connect your GitHub repository.
+2. Configure:
+   - **Language / Runtime:** `Docker` (Dockerfile Path: `./Dockerfile`, Build Context: `.`)
+   - **Instance Type:** **Free** (`$0/month` — skip adding a Persistent Disk)
+   - **Health Check Path:** `/health`
+   - **Start Command:** handled by `Dockerfile` (`uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1`)
+3. Add Environment Variables:
+   ```dotenv
+   DATA_DIR=/tmp/lecturelens
+   AUTH_REQUIRED=true
+   CORS_ORIGINS=https://<your-frontend>.onrender.com
+   MAX_UPLOAD_MB=500
+   CHUNK_MINUTES=12
+   DEFAULT_STT_ENGINE=groq_whisper
+   GEMINI_API_KEY=<your-google-ai-studio-key>
+   GROQ_API_KEY=<your-groq-api-key>
+   ```
 
-### 2. Backend Web Service (`lecturelens-api`) Settings
-- **Runtime:** Docker (`./Dockerfile`, context `.`) — bundles Python 3.12, `ffmpeg`, `ffprobe`, and DejaVu fonts
-- **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1`
-  - **Single worker (`--workers 1`) is mandatory** so SQLite WAL writes, background pipeline tasks, and local FAISS indexes remain consistent in-process.
-- **Persistent Disk Mount:** `/var/data/lecturelens` (`10 GB`+)
-- **Health Check Path:** `/health`
-- **Environment Variables:**
-  ```dotenv
-  DATA_DIR=/var/data/lecturelens
-  AUTH_REQUIRED=true
-  CORS_ORIGINS=https://lecturelens-web.onrender.com
-  MAX_UPLOAD_MB=500
-  CHUNK_MINUTES=12
-  DEFAULT_STT_ENGINE=groq_whisper
-  GEMINI_API_KEY=<your-google-ai-studio-key>
-  GROQ_API_KEY=<your-groq-api-key>
-  ```
+#### Frontend Static Site (`lecturelens-web`)
+1. Click **New +** -> **Static Site** and connect the same GitHub repository.
+2. Configure:
+   - **Root Directory:** `frontend`
+   - **Build Command:** `npm ci && npm run build`
+   - **Publish Directory:** `dist`
+3. Add Build Environment Variable:
+   ```dotenv
+   VITE_API_URL=https://<your-backend>.onrender.com
+   ```
+4. Under **Redirects/Rewrites**, add:
+   - **Source:** `/*` -> **Destination:** `/index.html` -> **Action:** `Rewrite` (status `200`)
 
-### 3. Frontend Static Site (`lecturelens-web`) Settings
-- **Root Directory:** `frontend`
-- **Build Command:** `npm ci && npm run build`
-- **Publish Directory:** `dist`
-- **Rewrite / Redirect Rule:** Source `/*` -> Destination `/index.html` -> Action `Rewrite` (status `200`, prevents 404s on SPA refreshes)
-- **Environment Variables:**
-  ```dotenv
-  VITE_API_URL=https://lecturelens-api.onrender.com
-  ```
-  (Set before build so Vite embeds the HTTPS backend URL into `dist/` with no `localhost` fallback.)
+> **Free-Tier Notes:** Render Free Web Services run with **512 MB RAM** (`Dockerfile` installs slim CPU-only PyTorch and sets single-thread limits to minimize memory), sleep after **15 minutes** of inactivity (~50s cold-start wakeup), and use ephemeral `/tmp/lecturelens` storage (SQLite DB and FAISS indexes reset on restarts/redeploys). Upgrade to `Starter` + Persistent Disk at `/var/data/lecturelens` whenever permanent storage is needed.
 
-### 4. Post-Deploy Smoke-Test Checklist
+### 2. Post-Deploy Smoke-Test Checklist
 - [ ] `GET https://<backend>.onrender.com/health` returns `200` with `"database": "ok"` and `"journal_mode": "wal"`.
 - [ ] Register User A on `https://<frontend>.onrender.com`, sign out, register User B, and verify User B's Dashboard does not see User A's lectures.
 - [ ] Sign back in as User A, upload a media file or submit a lecture URL, and confirm live 6-stage polling reaches `Ready`.

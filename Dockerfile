@@ -3,7 +3,11 @@ FROM python:3.12-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    DATA_DIR=/var/data/lecturelens
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    TOKENIZERS_PARALLELISM=false \
+    DATA_DIR=/tmp/lecturelens
 
 WORKDIR /app
 
@@ -15,15 +19,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
-RUN pip install --upgrade pip && pip install --no-cache-dir -r requirements.txt
+# Install slim CPU-only PyTorch wheel before sentence-transformers to avoid ~2GB CUDA wheels
+RUN pip install --upgrade pip && \
+    pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch && \
+    pip install --no-cache-dir -r requirements.txt
 
 COPY .env.example ./
 COPY app ./app
 
-# Ensure local fallback directory exists before persistent disk mount
-RUN mkdir -p /var/data/lecturelens/uploads /var/data/lecturelens/audio /var/data/lecturelens/faiss_indexes
+RUN mkdir -p /tmp/lecturelens/uploads /tmp/lecturelens/audio /tmp/lecturelens/faiss_indexes
 
 EXPOSE 8000
 
-# Single worker is mandatory for SQLite WAL locks, BackgroundTasks, and local FAISS indexes
+# Single worker keeps SQLite WAL locks, BackgroundTasks, and local FAISS indexes consistent
 CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]

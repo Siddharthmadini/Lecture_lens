@@ -1,19 +1,15 @@
 services:
-  # Backend FastAPI Web Service (Docker runtime for FFmpeg + FFprobe + Python 3.12)
+  # Backend FastAPI Web Service (Render Free Tier Docker runtime; ephemeral /tmp storage)
   - type: web
     name: lecturelens-api
     runtime: docker
-    plan: starter
+    plan: free
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /health
-    disk:
-      name: lecturelens-data
-      mountPath: /var/data/lecturelens
-      sizeGB: 10
     envVars:
       - key: DATA_DIR
-        value: /var/data/lecturelens
+        value: /tmp/lecturelens
       - key: AUTH_REQUIRED
         value: "true"
       - key: MAX_UPLOAD_MB
@@ -29,7 +25,7 @@ services:
       - key: GROQ_API_KEY
         sync: false
 
-  # Frontend React + Vite Static Site (served on Render CDN with SPA fallback)
+  # Frontend React + Vite Static Site (Free Render CDN with SPA rewrite)
   - type: web
     name: lecturelens-web
     runtime: static
