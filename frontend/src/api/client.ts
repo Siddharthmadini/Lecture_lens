@@ -13,9 +13,25 @@ import type {
   UserProfile,
 } from "../types/lecture";
 
+const rawApiUrl =
+  (import.meta.env.VITE_API_URL as string | undefined)?.trim() || "";
+const normalizedApiUrl = rawApiUrl
+  ? (
+      /^https?:\/\//i.test(rawApiUrl) ? rawApiUrl : `https://${rawApiUrl}`
+    ).replace(/\/+$/, "")
+  : "";
+
 export const API_BASE_URL =
-  (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/+$/, "") ||
-  "http://127.0.0.1:8000";
+  normalizedApiUrl || (import.meta.env.DEV ? "http://127.0.0.1:8000" : "");
+
+function getApiBaseUrl(): string {
+  if (!API_BASE_URL) {
+    throw new Error(
+      "VITE_API_URL is not configured for this production build. Set VITE_API_URL to your Render backend URL and redeploy."
+    );
+  }
+  return API_BASE_URL;
+}
 
 const TOKEN_STORAGE_KEY = "lecturelens_access_token";
 
@@ -139,7 +155,7 @@ async function requestJson<T>(
   if (typeof init?.body === "string" && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetch(`${getApiBaseUrl()}${path}`, {
     ...init,
     headers,
   });
@@ -250,8 +266,16 @@ export function uploadLectureFile(
       formData.append("language", language.trim());
     }
 
+    let apiBase: string;
+    try {
+      apiBase = getApiBaseUrl();
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${API_BASE_URL}/lectures/upload`, true);
+    xhr.open("POST", `${apiBase}/lectures/upload`, true);
     const token = getAuthToken();
     if (token) {
       xhr.setRequestHeader("Authorization", `Bearer ${token}`);
@@ -381,7 +405,7 @@ export async function downloadExport(
   format: "pdf" | "txt" | "audio"
 ): Promise<{ blob: Blob; filename: string }> {
   const response = await fetch(
-    `${API_BASE_URL}/lectures/${lectureId}/export/${format}`,
+    `${getApiBaseUrl()}/lectures/${lectureId}/export/${format}`,
     {
       headers: buildAuthHeaders(),
     }

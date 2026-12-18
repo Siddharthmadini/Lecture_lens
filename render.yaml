@@ -1,0 +1,48 @@
+services:
+  # Backend FastAPI Web Service (Docker runtime for FFmpeg + FFprobe + Python 3.12)
+  - type: web
+    name: lecturelens-api
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    disk:
+      name: lecturelens-data
+      mountPath: /var/data/lecturelens
+      sizeGB: 10
+    envVars:
+      - key: DATA_DIR
+        value: /var/data/lecturelens
+      - key: AUTH_REQUIRED
+        value: "true"
+      - key: MAX_UPLOAD_MB
+        value: "500"
+      - key: CHUNK_MINUTES
+        value: "12"
+      - key: DEFAULT_STT_ENGINE
+        value: groq_whisper
+      - key: CORS_ORIGINS
+        sync: false # Set to your Render Static Site URL, e.g. https://lecturelens-web.onrender.com
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+
+  # Frontend React + Vite Static Site (served on Render CDN with SPA fallback)
+  - type: web
+    name: lecturelens-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: VITE_API_URL
+        fromService:
+          type: web
+          name: lecturelens-api
+          property: host

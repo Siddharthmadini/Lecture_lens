@@ -140,52 +140,54 @@ npm run build
 
 ---
 
-## Production Deployment Guide
+## Production Deployment Guide (Render)
 
-### 1. Required Production Environment Variables
-Configure these in your backend `.env` or host secret manager:
-```dotenv
-GEMINI_API_KEY=<your-google-ai-studio-key>
-GROQ_API_KEY=<your-groq-api-key>
-DEFAULT_STT_ENGINE=groq_whisper
-MAX_UPLOAD_MB=500
-CHUNK_MINUTES=12
-AUTH_REQUIRED=true
-CORS_ORIGINS=https://your-frontend-domain.com
-DATA_DIR=/var/lib/lecturelens/data
-```
-- Set `AUTH_REQUIRED=true` in production so all lecture uploads, history, study outputs, exports, and RAG queries require an authenticated user session.
-- Set `CORS_ORIGINS` to a comma-separated list of your exact production frontend origins (no wildcards).
-- In `frontend/.env.production` (or build environment), set:
+LectureLens includes a Render Blueprint (`render.yaml`) and backend container definition (`Dockerfile`) configured exclusively for Render (`Web Service` + `Static Site` + `Persistent Disk`).
+
+### 1. Deploy via Render Blueprint (`render.yaml`)
+1. Push the repository root (`lecturelens/`) containing `render.yaml`, `Dockerfile`, and `frontend/` to GitHub.
+2. In Render Dashboard, select **New +** -> **Blueprint** and connect your GitHub repository.
+3. Render provisions two services:
+   - **`lecturelens-api`** (`Web Service`, Docker runtime, `Dockerfile`, Persistent Disk `/var/data/lecturelens`, Health Check `/health`)
+   - **`lecturelens-web`** (`Static Site`, `rootDir: frontend`, `npm ci && npm run build`, publish dir `dist`, SPA rewrite `/* -> /index.html`, auto-injected `VITE_API_URL`)
+4. Enter the prompted `sync: false` secrets on **`lecturelens-api`**:
+   - `GEMINI_API_KEY`
+   - `GROQ_API_KEY`
+   - `CORS_ORIGINS`: set to your deployed static site origin (e.g. `https://lecturelens-web.onrender.com`)
+
+> Note: Render Persistent Disks require a paid Web Service plan (`starter` or higher). Free Render Web Services use ephemeral storage, so SQLite and FAISS indexes would reset on restart without a mounted disk.
+
+### 2. Backend Web Service (`lecturelens-api`) Settings
+- **Runtime:** Docker (`./Dockerfile`, context `.`) — bundles Python 3.12, `ffmpeg`, `ffprobe`, and DejaVu fonts
+- **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1`
+  - **Single worker (`--workers 1`) is mandatory** so SQLite WAL writes, background pipeline tasks, and local FAISS indexes remain consistent in-process.
+- **Persistent Disk Mount:** `/var/data/lecturelens` (`10 GB`+)
+- **Health Check Path:** `/health`
+- **Environment Variables:**
   ```dotenv
-  VITE_API_URL=https://api.your-domain.com
+  DATA_DIR=/var/data/lecturelens
+  AUTH_REQUIRED=true
+  CORS_ORIGINS=https://lecturelens-web.onrender.com
+  MAX_UPLOAD_MB=500
+  CHUNK_MINUTES=12
+  DEFAULT_STT_ENGINE=groq_whisper
+  GEMINI_API_KEY=<your-google-ai-studio-key>
+  GROQ_API_KEY=<your-groq-api-key>
   ```
 
-### 2. Database & Persistent Storage Setup
-- Mount a **persistent disk/volume** at `DATA_DIR` (e.g., `/var/lib/lecturelens/data`) containing:
-  - `lecturelens.db` (SQLite with `PRAGMA journal_mode=WAL` enabled automatically on startup)
-  - `faiss_indexes/{lecture_id}/` (per-lecture FAISS vector indexes and chunk metadata)
-  - `uploads/` and `audio/` (ephemeral scratch space; raw videos and temp chunks are deleted immediately after transcription)
-- **Important for SQLite WAL:** Run a **single** FastAPI worker process (or use external Postgres if scaling horizontally across multiple nodes) because SQLite WAL locks are local to a single host filesystem.
-- Ensure `ffmpeg` and `ffprobe` are installed on the container/server image (`apt-get install -y ffmpeg`).
-
-### 3. Production Build & Start Commands
-- **Backend (inside `lecturelens/`):**
-  ```bash
-  uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+### 3. Frontend Static Site (`lecturelens-web`) Settings
+- **Root Directory:** `frontend`
+- **Build Command:** `npm ci && npm run build`
+- **Publish Directory:** `dist`
+- **Rewrite / Redirect Rule:** Source `/*` -> Destination `/index.html` -> Action `Rewrite` (status `200`, prevents 404s on SPA refreshes)
+- **Environment Variables:**
+  ```dotenv
+  VITE_API_URL=https://lecturelens-api.onrender.com
   ```
-- **Frontend (inside `lecturelens/frontend/`):**
-  ```bash
-  npm ci
-  npm run build
-  ```
-  Serve the generated `frontend/dist/` folder via Nginx, Caddy, Cloudflare Pages, or Vercel, and terminate HTTPS/TLS at your reverse proxy or load balancer.
+  (Set before build so Vite embeds the HTTPS backend URL into `dist/` with no `localhost` fallback.)
 
-### 4. Production Hosting Checklist
-- [ ] HTTPS enabled on both frontend and backend origins (`VITE_API_URL` uses `https://`).
-- [ ] `AUTH_REQUIRED=true` and `CORS_ORIGINS` locked to the deployed frontend domain.
-- [ ] `GEMINI_API_KEY` and `GROQ_API_KEY` stored as platform secrets (never committed to Git).
-- [ ] Reverse proxy upload limit (`client_max_body_size` in Nginx) set to at least `500M` to match `MAX_UPLOAD_MB=500`.
-- [ ] Proxy read timeout set to `>= 120s` for large file uploads and audio summary generation.
-- [ ] Persistent volume mounted for `DATA_DIR` with regular backups of `lecturelens.db` and `faiss_indexes/`.
-- [ ] Health probe configured against `GET /health` (expects HTTP `200` and `"database": "ok"`).
+### 4. Post-Deploy Smoke-Test Checklist
+- [ ] `GET https://<backend>.onrender.com/health` returns `200` with `"database": "ok"` and `"journal_mode": "wal"`.
+- [ ] Register User A on `https://<frontend>.onrender.com`, sign out, register User B, and verify User B's Dashboard does not see User A's lectures.
+- [ ] Sign back in as User A, upload a media file or submit a lecture URL, and confirm live 6-stage polling reaches `Ready`.
+- [ ] Verify Overview, Study Notes, 2M/5M/10M Exam Questions (>=5 each), Interactive Quiz (>=10 MCQs), RAG Doubt Chat (`[MM:SS - MM:SS]` citations), and PDF/TXT/Audio exports all succeed.

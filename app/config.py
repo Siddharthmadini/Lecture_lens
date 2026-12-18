@@ -59,6 +59,19 @@ class Settings(BaseSettings):
             if directory is not None:
                 directory.mkdir(parents=True, exist_ok=True)
 
+    def parsed_cors_origins(self) -> list[str]:
+        """Parse comma-separated CORS_ORIGINS, normalizing Render hosts and trailing slashes."""
+        origins: list[str] = []
+        for raw in self.cors_origins.split(","):
+            item = raw.strip().rstrip("/")
+            if not item:
+                continue
+            if item != "*" and not item.startswith(("http://", "https://")):
+                item = f"https://{item}"
+            if item not in origins:
+                origins.append(item)
+        return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
+
 
 @lru_cache
 def get_settings() -> Settings:

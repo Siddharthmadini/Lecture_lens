@@ -201,3 +201,24 @@ def test_health_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         assert str(payload["journal_mode"]).lower() == "wal"
     finally:
         get_settings.cache_clear()
+
+
+def test_parsed_cors_origins_normalizes_render_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify CORS_ORIGINS normalizes trailing slashes and bare Render hostnames."""
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv(
+        "CORS_ORIGINS",
+        "https://lecturelens-web.onrender.com/, lecturelens-preview.onrender.com , http://localhost:5173/",
+    )
+    get_settings.cache_clear()
+    try:
+        origins = get_settings().parsed_cors_origins()
+        assert origins == [
+            "https://lecturelens-web.onrender.com",
+            "https://lecturelens-preview.onrender.com",
+            "http://localhost:5173",
+        ]
+    finally:
+        get_settings.cache_clear()
