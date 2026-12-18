@@ -458,13 +458,16 @@ def process_url_ingestion_pipeline(
 
 @app.get("/health")
 def health_check() -> JSONResponse:
-    """Verify application and SQLite database health."""
+    """Verify application and database (PostgreSQL or WAL SQLite) health."""
     app_settings = get_settings()
     try:
         with db_session() as conn:
             conn.execute("SELECT 1").fetchone()
-            journal_row = conn.execute("PRAGMA journal_mode;").fetchone()
-            journal_mode = journal_row[0] if journal_row else "unknown"
+            if getattr(conn, "is_postgres", False):
+                journal_mode = "postgresql"
+            else:
+                journal_row = conn.execute("PRAGMA journal_mode;").fetchone()
+                journal_mode = journal_row[0] if journal_row else "unknown"
     except Exception as exc:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -932,10 +935,20 @@ def ask_lecture_doubt(
             top_k=payload.top_k,
         )
     except FileNotFoundError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
+        # Ephemeral container storage may wipe FAISS files on restart; rebuild lazily from DB transcript
+        transcript = get_transcript(lecture_id)
+        if transcript is not None and transcript.segments:
+            rag.build_lecture_index(lecture_id, transcript)
+            answer = rag.answer_doubt(
+                lecture_id=lecture_id,
+                question=payload.question,
+                top_k=payload.top_k,
+            )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
     return answer.model_dump()
 
 

@@ -1,6 +1,7 @@
 """SQLite database initialization and CRUD helpers for LectureLens."""
 
 import json
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -125,6 +126,140 @@ CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
 """
 
 
+_PG_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    hashed_password TEXT,
+    default_language TEXT NOT NULL DEFAULT '',
+    theme TEXT NOT NULL DEFAULT 'dark' CHECK (theme IN ('dark', 'light')),
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+);
+
+CREATE TABLE IF NOT EXISTS lectures (
+    id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    audio_path TEXT,
+    file_size_bytes BIGINT,
+    duration_seconds DOUBLE PRECISION,
+    stt_engine TEXT,
+    status TEXT NOT NULL DEFAULT 'uploaded'
+        CHECK (status IN (
+            'uploaded',
+            'extracting_audio',
+            'transcribing',
+            'generating',
+            'indexing_rag',
+            'ready',
+            'failed'
+        )),
+    progress INTEGER NOT NULL DEFAULT 0 CHECK (progress >= 0 AND progress <= 100),
+    error_message TEXT,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT),
+    updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+);
+
+CREATE TABLE IF NOT EXISTS transcripts (
+    id TEXT PRIMARY KEY,
+    lecture_id TEXT NOT NULL UNIQUE REFERENCES lectures(id) ON DELETE CASCADE,
+    language TEXT NOT NULL,
+    engine TEXT NOT NULL,
+    duration DOUBLE PRECISION NOT NULL,
+    segments_json TEXT NOT NULL,
+    full_text TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+);
+
+CREATE TABLE IF NOT EXISTS outputs (
+    id TEXT PRIMARY KEY,
+    lecture_id TEXT NOT NULL UNIQUE REFERENCES lectures(id) ON DELETE CASCADE,
+    short_summary TEXT NOT NULL,
+    detailed_summary TEXT NOT NULL,
+    structured_notes_markdown TEXT NOT NULL,
+    exam_questions_json TEXT NOT NULL,
+    quiz_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT),
+    updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+);
+
+CREATE TABLE IF NOT EXISTS quiz_results (
+    id TEXT PRIMARY KEY,
+    lecture_id TEXT NOT NULL REFERENCES lectures(id) ON DELETE CASCADE,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    score INTEGER NOT NULL CHECK (score >= 0),
+    total_questions INTEGER NOT NULL CHECK (total_questions > 0),
+    answers_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::TEXT)
+);
+
+CREATE INDEX IF NOT EXISTS idx_lectures_user_id ON lectures(user_id);
+CREATE INDEX IF NOT EXISTS idx_lectures_status ON lectures(status);
+CREATE INDEX IF NOT EXISTS idx_quiz_results_lecture_id ON quiz_results(lecture_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS default_language TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'dark';
+"""
+
+
+def _translate_sqlite_to_pg(sql: str) -> str:
+    """Convert SQLite '?' placeholders and datetime('now') calls for PostgreSQL."""
+    converted = re.sub(r"datetime\(\s*'now'\s*\)", "(CURRENT_TIMESTAMP::TEXT)", sql, flags=re.IGNORECASE)
+    # Replace '?' outside single-quoted string literals with '%s'
+    parts = re.split(r"('(?:''|[^'])*')", converted)
+    for idx in range(0, len(parts), 2):
+        parts[idx] = parts[idx].replace("?", "%s")
+    return "".join(parts)
+
+
+class _PgConnectionAdapter:
+    """Minimal sqlite3-compatible adapter around a psycopg v3 connection."""
+
+    is_postgres = True
+
+    def __init__(self, raw_conn: Any) -> None:
+        self._conn = raw_conn
+
+    def execute(self, sql: str, params: Any = ()) -> Any:
+        pg_sql = _translate_sqlite_to_pg(sql)
+        if params:
+            return self._conn.execute(pg_sql, tuple(params))
+        return self._conn.execute(pg_sql)
+
+    def executescript(self, sql: str) -> None:
+        for stmt in sql.split(";"):
+            cleaned = stmt.strip()
+            if cleaned:
+                self._conn.execute(cleaned)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def _using_postgres(db_path: Path | str | None = None) -> bool:
+    """Return True when DATABASE_URL is configured and no explicit SQLite db_path was given."""
+    return db_path is None and bool(get_settings().resolved_database_url())
+
+
 def _resolve_db_path(db_path: Path | str | None = None) -> Path:
     """Resolve database file path from explicit argument or active settings."""
     if db_path is not None:
@@ -134,8 +269,16 @@ def _resolve_db_path(db_path: Path | str | None = None) -> Path:
     return resolved
 
 
-def get_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
-    """Open a SQLite connection configured with WAL mode and foreign keys."""
+def get_connection(db_path: Path | str | None = None) -> Any:
+    """Open a PostgreSQL (if DATABASE_URL is set) or WAL-mode SQLite connection."""
+    if _using_postgres(db_path):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        db_url = get_settings().resolved_database_url()
+        raw_conn = psycopg.connect(db_url, row_factory=dict_row, connect_timeout=15)
+        return _PgConnectionAdapter(raw_conn)
+
     path = _resolve_db_path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
@@ -148,8 +291,8 @@ def get_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
 
 
 @contextmanager
-def db_session(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection]:
-    """Yield a transactional SQLite connection and ensure clean close."""
+def db_session(db_path: Path | str | None = None) -> Iterator[Any]:
+    """Yield a transactional DB connection (PostgreSQL or SQLite) and ensure clean close."""
     conn = get_connection(db_path)
     try:
         yield conn
@@ -162,8 +305,12 @@ def db_session(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection
 
 
 def init_db(db_path: Path | str | None = None) -> None:
-    """Initialize SQLite schema, run safe column migrations, and enforce WAL mode."""
+    """Initialize PostgreSQL or SQLite schema and run safe column migrations."""
     with db_session(db_path) as conn:
+        if getattr(conn, "is_postgres", False):
+            conn.executescript(_PG_SCHEMA_SQL)
+            return
+
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.executescript(_SCHEMA_SQL)

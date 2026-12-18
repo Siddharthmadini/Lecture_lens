@@ -157,11 +157,13 @@ Create the two services individually in the Render Dashboard:
 3. Add Environment Variables:
    ```dotenv
    DATA_DIR=/tmp/lecturelens
+   DATABASE_URL=postgresql://<user>:<password>@<neon-host>/<db>?sslmode=require
    AUTH_REQUIRED=true
    CORS_ORIGINS=https://<your-frontend>.onrender.com
    MAX_UPLOAD_MB=500
    CHUNK_MINUTES=12
    DEFAULT_STT_ENGINE=groq_whisper
+   RAG_LIGHTWEIGHT_EMBEDDINGS=true
    GEMINI_API_KEY=<your-google-ai-studio-key>
    GROQ_API_KEY=<your-groq-api-key>
    ```
@@ -179,7 +181,7 @@ Create the two services individually in the Render Dashboard:
 4. Under **Redirects/Rewrites**, add:
    - **Source:** `/*` -> **Destination:** `/index.html` -> **Action:** `Rewrite` (status `200`)
 
-> **Free-Tier Notes:** Render Free Web Services run with **512 MB RAM** (`Dockerfile` installs slim CPU-only PyTorch and sets single-thread limits to minimize memory), sleep after **15 minutes** of inactivity (~50s cold-start wakeup), and use ephemeral `/tmp/lecturelens` storage (SQLite DB and FAISS indexes reset on restarts/redeploys). Upgrade to `Starter` + Persistent Disk at `/var/data/lecturelens` whenever permanent storage is needed.
+> **Free Permanent Persistence (`DATABASE_URL` via Neon.tech):** Without `DATABASE_URL`, SQLite lives in `/tmp/lecturelens` and resets whenever Render Free restarts or sleeps (15 min idle). Creating a free project on [neon.tech](https://neon.tech) ($0/month, no credit card, no expiry) and setting `DATABASE_URL` on `Lecture_lens-api` preserves all user accounts, sessions, lecture history, transcripts, notes, exam prep, and quizzes permanently. Any missing FAISS index in `/tmp` after a restart is automatically rebuilt on-the-fly from the stored transcript during Doubt Chat!
 
 ### 2. Post-Deploy Smoke-Test Checklist
 - [ ] `GET https://<backend>.onrender.com/health` returns `200` with `"database": "ok"` and `"journal_mode": "wal"`.

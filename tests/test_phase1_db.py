@@ -251,3 +251,28 @@ def test_fail_stale_in_progress_jobs_recovers_stuck_jobs(tmp_path: Path) -> None
     assert recovered == 1
     assert get_job_status(stuck["id"], db_path=db_file).status == "failed"  # type: ignore[union-attr]
     assert get_job_status(ready["id"], db_path=db_file).status == "ready"  # type: ignore[union-attr]
+
+
+def test_postgres_url_and_sql_translation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify DATABASE_URL normalization and SQLite-to-PostgreSQL SQL translation."""
+    from app.db import _translate_sqlite_to_pg
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("DATABASE_URL", "  'postgres://user:pass@ep-demo.neon.tech/neondb?sslmode=require'  ")
+    get_settings.cache_clear()
+    try:
+        assert (
+            get_settings().resolved_database_url()
+            == "postgresql://user:pass@ep-demo.neon.tech/neondb?sslmode=require"
+        )
+    finally:
+        get_settings.cache_clear()
+
+    translated = _translate_sqlite_to_pg(
+        "UPDATE sessions SET revoked_at = datetime('now') WHERE token_hash = ? AND note = 'keep?'"
+    )
+    assert "(CURRENT_TIMESTAMP::TEXT)" in translated
+    assert "token_hash = %s" in translated
+    assert "'keep?'" in translated

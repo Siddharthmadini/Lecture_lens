@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     session_ttl_hours: int = Field(default=168, gt=0)
     rag_lightweight_embeddings: bool = False
+    database_url: str = ""
 
     data_dir: Path = BASE_DIR / "data"
     uploads_dir: Path | None = None
@@ -72,6 +73,13 @@ class Settings(BaseSettings):
             if item not in origins:
                 origins.append(item)
         return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+    def resolved_database_url(self) -> str:
+        """Return normalized PostgreSQL DATABASE_URL if configured, else empty string."""
+        raw = self.database_url.strip().strip('"').strip("'")
+        if raw.startswith("postgres://"):
+            return "postgresql://" + raw[len("postgres://") :]
+        return raw
 
 
 @lru_cache

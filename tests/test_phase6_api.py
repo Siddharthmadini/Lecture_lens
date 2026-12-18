@@ -258,3 +258,63 @@ def test_upload_rejects_bad_extension_and_handles_pipeline_failure(
             assert not (tmp_path / "data" / "uploads" / f"{lecture_id}.mp3").exists()
     finally:
         get_settings.cache_clear()
+
+
+def test_doubt_auto_rebuilds_missing_faiss_index_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If ephemeral FAISS directory was wiped, /doubt lazily rebuilds it from persisted transcript."""
+    from app.db import create_lecture, save_transcript, update_job_status
+    from app.services.rag import _LLMDoubtOutput
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("RAG_LIGHTWEIGHT_EMBEDDINGS", "true")
+    get_settings.cache_clear()
+
+    try:
+        with TestClient(app) as client:
+            reg = client.post(
+                "/auth/register",
+                json={
+                    "name": "FAISS Recovery User",
+                    "email": "faiss_recovery@example.com",
+                    "password": "StrongPassword123!",
+                },
+            )
+            assert reg.status_code == 201
+            body = reg.json()
+            headers = {"Authorization": f"Bearer {body['access_token']}"}
+            uid = body["user"]["id"]
+
+            lec = create_lecture(
+                title="Persisted Lecture Without Disk FAISS",
+                original_filename="notes.pdf",
+                file_path="",
+                user_id=uid,
+            )
+            save_transcript(lec["id"], _sample_transcript())
+            update_job_status(lec["id"], "ready", 100)
+
+            assert not (tmp_path / "data" / "faiss_indexes" / lec["id"]).exists()
+
+            with patch(
+                "app.services.rag.generate_structured_json",
+                return_value=_LLMDoubtOutput(
+                    answer="Page tables map virtual addresses to physical frames [00:00 - 00:02].",
+                    covered_in_lecture=True,
+                    cited_chunk_indices=[0],
+                ),
+            ):
+                res = client.post(
+                    f"/lectures/{lec['id']}/doubt",
+                    headers=headers,
+                    json={"question": "What does a page table do?"},
+                )
+
+            assert res.status_code == 200
+            ans = res.json()
+            assert ans["covered_in_lecture"] is True
+            assert "Page tables" in ans["answer"]
+            assert (tmp_path / "data" / "faiss_indexes" / lec["id"] / "index.faiss").is_file()
+    finally:
+        get_settings.cache_clear()
